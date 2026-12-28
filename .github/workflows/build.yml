@@ -18,6 +18,12 @@ jobs:
       - name: Check shaders
         run: swift tools/check_shaders.swift App/Resources/Shaders.txt
 
+      - name: Check photo grading
+        run: |
+          mkdir -p build/test && cp tools/tests/photo_test.swift build/test/main.swift
+          swiftc -O build/test/main.swift App/Render/PhotoGrader.swift App/LUT/Thumbnails.swift -o build/test/photo
+          ./build/test/photo
+
       - name: Create Xcode project
         run: |
           brew install xcodegen
@@ -32,6 +38,7 @@ jobs:
             -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             2>&1 | tee build.log | grep -E "error:|warning: .*\.swift|BUILD" || true
           grep -q "BUILD SUCCEEDED" build.log
