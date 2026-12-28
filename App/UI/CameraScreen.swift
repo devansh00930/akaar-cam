@@ -44,6 +44,9 @@ struct CameraScreen: View {
                 }
             }
         }
+        #if targetEnvironment(simulator)
+        .onAppear(perform: openTestScreen)
+        #endif
         .sheet(isPresented: $showSettings) {
             SettingsSheet(engine: engine)
         }
@@ -57,6 +60,19 @@ struct CameraScreen: View {
     private var messageShown: Binding<Bool> {
         Binding(get: { engine.message != nil }, set: { if !$0 { engine.message = nil } })
     }
+
+    #if targetEnvironment(simulator)
+    /// Lets the simulator check open a screen without touching it.
+    private func openTestScreen() {
+        switch ProcessInfo.processInfo.environment["AKAAR_SCREEN"] {
+        case "lut": panel = .lut
+        case "exposure": panel = .exposure
+        case "photo": engine.setMode(.photo)
+        case "settings": showSettings = true
+        default: break
+        }
+    }
+    #endif
 
     // MARK: Top bar
 
