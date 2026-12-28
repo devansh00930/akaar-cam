@@ -95,7 +95,7 @@ struct CameraScreen: View {
                 showSettings = true
             } label: {
                 HStack(spacing: 6) {
-                    Text(modeText)
+                    Text(modeText).fixedSize()
                     Image(systemName: "gearshape.fill")
                 }
                 .padding(.horizontal, 12)

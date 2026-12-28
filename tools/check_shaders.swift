@@ -14,7 +14,17 @@ do {
         print("error: missing shader functions \(missing)")
         exit(1)
     }
-    print("Shaders OK")
+    for name in ["recordFrame", "recordLog", "recordNormal", "developRaw", "shrinkLog"] {
+        _ = try device.makeComputePipelineState(function: library.makeFunction(name: name)!)
+    }
+    for name in ["previewFragment", "previewLogFragment", "previewNormalFragment"] {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "previewVertex")
+        descriptor.fragmentFunction = library.makeFunction(name: name)
+        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+        _ = try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+    print("Shaders and pipelines OK")
 } catch {
     print("error: shaders did not compile: \(error)")
     exit(1)

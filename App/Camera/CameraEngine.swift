@@ -856,7 +856,7 @@ final class CameraEngine: NSObject, ObservableObject {
             look: saveLUTInVideo ? currentLook : LookState(),
             timing: timing,
             audioSettings: mode != .video || audioOutput.connection(with: .audio) == nil
-                ? nil : audioOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov) as? [String: Any])
+                ? nil : audioOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov))
 
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")

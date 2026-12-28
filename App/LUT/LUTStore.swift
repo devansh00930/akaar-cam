@@ -80,6 +80,10 @@ final class LUTStore: ObservableObject {
                      pack: nil, offset: 0, fileURL: url)
             }
         looks = builtIn + imported
+        // Natural first, so the starting point is always easy to find.
+        if let index = looks.firstIndex(where: { $0.id == "clean.natural" }) {
+            looks.insert(looks.remove(at: index), at: 0)
+        }
         var names: [String] = []
         for look in looks where !names.contains(look.category) { names.append(look.category) }
         categories = names
