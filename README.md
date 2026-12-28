@@ -6,7 +6,7 @@ Banaya gaya hai iPhone 14 Pro Max ke liye (iOS 17 ya usse naya).
 ## Build kaise hoti hai
 
 `main` branch par push hote hi GitHub Actions **Build IPA** chalata hai.
-Actions tab > latest run > Artifacts > **AkaarCam-ipa** download karo aur zip extract karo.
+Build ke baad repo ke **Releases** page se `AkaarCam.ipa` download karo.
 
 Build fail ho to run ke Summary page par "Build errors" wala box copy karke bhejo.
 
