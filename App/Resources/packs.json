@@ -1,0 +1,203 @@
+{
+"size": 33,
+"looks": [
+{
+"id": "pack.film.ektar-100",
+"name": "Ektar 100",
+"category": "Film",
+"offset": 0
+},
+{
+"id": "pack.film.gold-200",
+"name": "Gold 200",
+"category": "Film",
+"offset": 143748
+},
+{
+"id": "pack.film.pro-400h",
+"name": "Pro 400H",
+"category": "Film",
+"offset": 287496
+},
+{
+"id": "pack.film.velvia-50",
+"name": "Velvia 50",
+"category": "Film",
+"offset": 431244
+},
+{
+"id": "pack.film.cinestill-800t",
+"name": "CineStill 800T",
+"category": "Film",
+"offset": 574992
+},
+{
+"id": "pack.bnw.tri-x-400",
+"name": "Tri-X 400",
+"category": "B&W",
+"offset": 718740
+},
+{
+"id": "pack.cinematic.m-bleach",
+"name": "M Bleach",
+"category": "Cinematic",
+"offset": 862488
+},
+{
+"id": "pack.cool.m-blue",
+"name": "M Blue",
+"category": "Cool",
+"offset": 1006236
+},
+{
+"id": "pack.cinematic.m-chrome",
+"name": "M Chrome",
+"category": "Cinematic",
+"offset": 1149984
+},
+{
+"id": "pack.cinematic.m-cine",
+"name": "M Cine",
+"category": "Cinematic",
+"offset": 1293732
+},
+{
+"id": "pack.vintage.m-fade",
+"name": "M Fade",
+"category": "Vintage",
+"offset": 1437480
+},
+{
+"id": "pack.warm.m-gold",
+"name": "M Gold",
+"category": "Warm",
+"offset": 1581228
+},
+{
+"id": "pack.bnw.m-mono",
+"name": "M Mono",
+"category": "B&W",
+"offset": 1724976
+},
+{
+"id": "pack.bnw.m-noir",
+"name": "M Noir",
+"category": "B&W",
+"offset": 1868724
+},
+{
+"id": "pack.teal-orange.m-teal",
+"name": "M Teal",
+"category": "Teal Orange",
+"offset": 2012472
+},
+{
+"id": "pack.cinematic.slay-neon",
+"name": "Slay Neon",
+"category": "Cinematic",
+"offset": 2156220
+},
+{
+"id": "pack.warm.golden-hour",
+"name": "Golden Hour",
+"category": "Warm",
+"offset": 2299968
+},
+{
+"id": "pack.moody.forest-moody",
+"name": "Forest Moody",
+"category": "Moody",
+"offset": 2443716
+},
+{
+"id": "pack.vintage.vintage-70s",
+"name": "Vintage 70s",
+"category": "Vintage",
+"offset": 2587464
+},
+{
+"id": "pack.cinematic.bleach-bypass",
+"name": "Bleach Bypass",
+"category": "Cinematic",
+"offset": 2731212
+},
+{
+"id": "pack.cool.night-blue",
+"name": "Night Blue",
+"category": "Cool",
+"offset": 2874960
+},
+{
+"id": "pack.cinematic.neon-night",
+"name": "Neon Night",
+"category": "Cinematic",
+"offset": 3018708
+},
+{
+"id": "pack.clean.soft-pastel",
+"name": "Soft Pastel",
+"category": "Clean",
+"offset": 3162456
+},
+{
+"id": "pack.vintage.sepia",
+"name": "Sepia",
+"category": "Vintage",
+"offset": 3306204
+},
+{
+"id": "pack.cool.blue-hour",
+"name": "Blue Hour",
+"category": "Cool",
+"offset": 3449952
+},
+{
+"id": "pack.cinematic.motion-neon",
+"name": "Motion Neon",
+"category": "Cinematic",
+"offset": 3593700
+},
+{
+"id": "pack.vintage.cross-film",
+"name": "Cross Film",
+"category": "Vintage",
+"offset": 3737448
+},
+{
+"id": "pack.bnw.blueprint",
+"name": "Blueprint",
+"category": "B&W",
+"offset": 3881196
+},
+{
+"id": "pack.vintage.dark-sepia",
+"name": "Dark Sepia",
+"category": "Vintage",
+"offset": 4024944
+},
+{
+"id": "pack.moody.security-cam",
+"name": "Security Cam",
+"category": "Moody",
+"offset": 4168692
+},
+{
+"id": "pack.warm.golden-glow",
+"name": "Golden Glow",
+"category": "Warm",
+"offset": 4312440
+},
+{
+"id": "pack.cool.midnight-city",
+"name": "Midnight City",
+"category": "Cool",
+"offset": 4456188
+},
+{
+"id": "pack.bnw.tri-x-classic",
+"name": "Tri-X Classic",
+"category": "B&W",
+"offset": 4599936
+}
+]
+}

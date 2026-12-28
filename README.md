@@ -1,1 +1,49 @@
-# akaar-cam
+# Akaar Cam
+
+iPhone camera app: RAW se bana flat log, 106 LUTs, live LUT previews, manual controls.
+Banaya gaya hai iPhone 14 Pro Max ke liye (iOS 17 ya usse naya).
+
+## Build kaise hoti hai
+
+`main` branch par push hote hi GitHub Actions **Build IPA** chalata hai.
+Actions tab > latest run > Artifacts > **AkaarCam-ipa** download karo aur zip extract karo.
+
+Build fail ho to run ke Summary page par "Build errors" wala box copy karke bhejo.
+
+## iPhone mein install (Windows)
+
+1. PC par Sideloadly install karo aur iPhone ko cable se connect karo.
+2. `AkaarCam.ipa` Sideloadly mein daalo, apni Apple ID likho, Start dabao.
+3. iPhone par: Settings > General > VPN & Device Management > apni Apple ID > Trust.
+4. iPhone par: Settings > Privacy & Security > Developer Mode on karo, phone restart hoga.
+
+Free Apple ID par app 7 din chalti hai. Uske baad step 2 dobara karo.
+
+## Video ka format
+
+- 10-bit HEVC .mov, 4K ya 1080p, 24/25/30/60 fps
+- Curve: Apple Log wala, colour primaries: BT.2020
+- File par Rec.709 tag hai, taaki editor colours ko apne aap na badle
+- **RAW mode:** camera se 14-bit sensor frames leta hai aur app unhe khud log mein develop karti hai. 30 fps tak. Phone zyada garam hoga, stabilization nahi hai.
+- **Standard mode:** Apple ka 10-bit HDR (HLG) video log curve mein badalta hai. 60 fps tak, smooth.
+
+Editing: `Akaar_LUTs_cube` pack ki koi bhi .cube LUT clip par lagao
+(After Effects: Lumetri Color > Input LUT). Apple Log to Rec.709 wali LUTs bhi kaam karengi.
+
+## Modes
+
+- **PHOTO:** 12 MP ya 48 MP (sirf 1x camera), HEIC ya ProRAW, timer, flash. HEIC photo mein screen wali LUT lag jati hai. ProRAW bina LUT ke save hoti hai.
+- **VIDEO:** Standard (4K, 1080p, 60 fps tak) ya RAW (12 MP poora sensor 4:3, 4K, 1080p, 30 fps tak)
+- **SLO-MO:** 1080p, 120 ya 240 fps, bina awaaz
+- **TIME-LAPSE:** har 0.5 se 10 second mein ek frame
+
+## Folder
+
+- `App/Camera`: camera aur recording
+- `App/Render`, `App/Resources/Shaders.txt`: RAW develop, log curve aur LUT (GPU)
+- `App/LUT`: LUT library aur .cube import
+- `App/UI`: screens
+- `tools/make_luts.py`: Akaar LUTs yahin se banti hain
+- `tools/import_packs.py`: downloaded LUTs ko log ke liye convert karta hai
+- `tools/keep.json`: sirf wo LUTs jo ek dusre se saaf alag hain
+- `CREDITS.md`: downloaded LUTs ke credits. App mein bhi Settings > LUT credits mein hain, inhe mat hatana.

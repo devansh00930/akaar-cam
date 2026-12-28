@@ -1,0 +1,1237 @@
+import AVFoundation
+import CoreGraphics
+import Photos
+import SwiftUI
+import UIKit
+
+final class CameraEngine: NSObject, ObservableObject {
+    // MARK: State for the UI (main thread only)
+
+    @Published private(set) var isReady = false
+    @Published private(set) var isRecording = false
+    @Published private(set) var isSaving = false
+    @Published private(set) var recordSeconds = 0
+    @Published private(set) var audioLevel: Float = 0
+    @Published private(set) var isHot = false
+    @Published private(set) var minutesLeft = 0
+    @Published private(set) var permissionDenied = false
+    @Published var message: String?
+
+    @Published private(set) var lens: Lens
+    @Published private(set) var resolution: Resolution
+    @Published private(set) var fps: Int
+    @Published private(set) var stabilization: Bool
+    @Published private(set) var lenses: [Lens] = []
+
+    @Published private(set) var mode = CameraMode.video
+    @Published private(set) var photoSize: PhotoSize
+    @Published private(set) var photoRaw: Bool
+    @Published private(set) var canShoot48 = false
+    @Published private(set) var canShootRaw = false
+    @Published private(set) var hasFlash = false
+    @Published var flashOn = false
+    @Published var timerSeconds = 0
+    @Published private(set) var countdown = 0
+    @Published private(set) var slowRate: Int
+    @Published private(set) var lapseInterval: Double
+    @Published private(set) var captureMode: CaptureMode
+    @Published private(set) var rawRate = 0
+    @Published private(set) var exposureMode = ExposureMode.auto
+    @Published private(set) var brightness: Float = 0
+    @Published private(set) var iso: Float = 100
+    @Published private(set) var shutter = 50
+    @Published private(set) var isoRange: ClosedRange<Float> = 50...3200
+    @Published private(set) var autoWhiteBalance = true
+    @Published private(set) var kelvin: Float = 5000
+    @Published private(set) var autoFocus = true
+    @Published private(set) var focusPosition: Float = 0.5
+    @Published private(set) var canFocus = true
+
+    @Published private(set) var selectedLook: Look?      // nil = flat log
+    @Published private(set) var strength: Float = 1
+    @Published var saveLUTInVideo: Bool {
+        didSet { UserDefaults.standard.set(saveLUTInVideo, forKey: "saveLUTInVideo") }
+    }
+
+    @Published var lockWhenRecording: Bool {
+        didSet { UserDefaults.standard.set(lockWhenRecording, forKey: "lockWhenRecording") }
+    }
+    @Published var showGrid = false
+    @Published var showZebra = false { didSet { updateAids() } }
+    @Published var showPeaking = false { didSet { updateAids() } }
+    @Published var showHistogram = false { didSet { if !showHistogram { histogram = [] } } }
+    @Published private(set) var histogram: [Float] = []
+
+    let processor: FrameProcessor?
+    let luts = LUTStore()
+
+    // MARK: Capture
+
+    private let session = AVCaptureSession()
+    private let videoOutput = AVCaptureVideoDataOutput()
+    private let audioOutput = AVCaptureAudioDataOutput()
+    private let photoOutput = AVCapturePhotoOutput()
+    private let sessionQueue = DispatchQueue(label: "akaar.session")
+    private let dataQueue = DispatchQueue(label: "akaar.data", qos: .userInteractive)
+
+    private var videoInput: AVCaptureDeviceInput?          // sessionQueue
+    private var didSetUp = false                           // sessionQueue
+    private var device: AVCaptureDevice?                   // main
+    private var rotation: AVCaptureDevice.RotationCoordinator?
+    private var recorder: VideoRecorder?                   // dataQueue
+    private var developer: RawDeveloper?                   // dataQueue
+    private var rawFormat: OSType = 0                      // sessionQueue
+    private var rawWanted = false                          // sessionQueue
+    private var rawSize = (width: 3840, height: 2160)      // dataQueue
+    private var rawEmpty = 0                               // dataQueue
+    private var fullPhotoSize = CMVideoDimensions(width: 4032, height: 3024)      // main
+    private var normalPhotoSize = CMVideoDimensions(width: 4032, height: 3024)    // main
+    private var photoFormat: OSType = 0                    // main, 0 = ProRAW not available
+    private var stills: Set<Int64> = []                    // stillLock
+    private let stillLock = NSLock()
+    private var countdownTimer: Timer?
+    private var rawRunning = false                         // sessionQueue
+    private var rawInFlight = 0                            // sessionQueue
+    private var rawTarget = 2                              // sessionQueue
+    private var rawFailures = 0                            // sessionQueue
+    private var rawCount = 0                               // dataQueue
+    private var rawCountStart = Date()                     // dataQueue
+    private var recordStart: Date?
+    private var statusTimer: Timer?
+    private var statusTicks = 0
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+
+    // Shared with the preview
+    private let lock = NSLock()
+    private var frame: FrameSource?
+    private var look = LookState()
+    private var aids = PreviewAids()
+    private var clipLevel: Float = 0.80
+
+    override init() {
+        let defaults = UserDefaults.standard
+        lens = Lens(rawValue: defaults.string(forKey: "lens") ?? "") ?? .wide
+        resolution = Resolution(rawValue: defaults.string(forKey: "resolution") ?? "") ?? .uhd
+        let savedFPS = defaults.integer(forKey: "fps")
+        fps = frameRates.contains(savedFPS) ? savedFPS : 25
+        stabilization = defaults.object(forKey: "stabilization") as? Bool ?? true
+        saveLUTInVideo = defaults.bool(forKey: "saveLUTInVideo")
+        lockWhenRecording = defaults.object(forKey: "lockWhenRecording") as? Bool ?? true
+        photoSize = PhotoSize(rawValue: defaults.string(forKey: "photoSize") ?? "") ?? .standard
+        photoRaw = defaults.bool(forKey: "photoRaw")
+        let savedSlow = defaults.integer(forKey: "slowRate")
+        slowRate = slowMotionRates.contains(savedSlow) ? savedSlow : 120
+        let savedInterval = defaults.double(forKey: "lapseInterval")
+        lapseInterval = timeLapseIntervals.contains(savedInterval) ? savedInterval : 1
+        captureMode = CaptureMode(rawValue: defaults.string(forKey: "captureMode") ?? "") ?? .standard
+        var setupError: String?
+        do {
+            processor = try FrameProcessor()
+        } catch {
+            processor = nil
+            setupError = error.localizedDescription
+        }
+        super.init()
+        message = setupError
+        if let id = defaults.string(forKey: "look") {
+            selectedLook = luts.look(id: id)
+        } else {
+            selectedLook = luts.defaultLook
+        }
+        updateLook()
+        if let processor { developer = RawDeveloper(processor: processor) }
+
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(sessionInterrupted),
+                           name: Notification.Name("AVCaptureSessionWasInterruptedNotification"), object: session)
+        center.addObserver(self, selector: #selector(sessionFailed),
+                           name: Notification.Name("AVCaptureSessionRuntimeErrorNotification"), object: session)
+    }
+
+    // MARK: Start and stop
+
+    func start() {
+        AVCaptureDevice.requestAccess(for: .video) { video in
+            AVCaptureDevice.requestAccess(for: .audio) { audio in
+                DispatchQueue.main.async {
+                    guard video else {
+                        self.permissionDenied = true
+                        return
+                    }
+                    self.permissionDenied = false
+                    if !audio { self.message = "Microphone is off. Videos will have no sound." }
+                    self.startSession(withAudio: audio)
+                }
+            }
+        }
+    }
+
+    private func startSession(withAudio: Bool) {
+        updateLenses()
+        startStatusTimer()
+        sessionQueue.async { [self] in
+            if !didSetUp {
+                didSetUp = true
+                setUpOutputs(withAudio: withAudio)
+            }
+            if videoInput != nil {
+                if !session.isRunning { session.startRunning() }
+                if rawWanted {
+                    rawInFlight = 0
+                    sessionQueue.asyncAfter(deadline: .now() + 0.4) { self.startRaw() }
+                }
+            } else {
+                DispatchQueue.main.async { self.applyFormat() }
+            }
+        }
+    }
+
+    func stop() {
+        stopRecording()
+        statusTimer?.invalidate()
+        statusTimer = nil
+        dataQueue.async { [self] in
+            sessionQueue.async { [self] in
+                rawRunning = false
+                if session.isRunning { session.stopRunning() }
+            }
+        }
+    }
+
+    private func setUpOutputs(withAudio: Bool) {
+        session.beginConfiguration()
+        session.sessionPreset = .inputPriority
+        // Without this, iOS picks the colour space and can turn off HLG.
+        session.automaticallyConfiguresCaptureDeviceForWideColor = false
+
+        videoOutput.alwaysDiscardsLateVideoFrames = false
+        videoOutput.setSampleBufferDelegate(self, queue: dataQueue)
+        if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
+        photoOutput.maxPhotoQualityPrioritization = .quality
+
+        if withAudio, let mic = AVCaptureDevice.default(for: .audio),
+           let input = try? AVCaptureDeviceInput(device: mic), session.canAddInput(input) {
+            session.addInput(input)
+            audioOutput.setSampleBufferDelegate(self, queue: dataQueue)
+            if session.canAddOutput(audioOutput) { session.addOutput(audioOutput) }
+        }
+        session.commitConfiguration()
+    }
+
+    // MARK: Modes
+
+    /// RAW frames are used for normal video only.
+    var usesRaw: Bool { mode == .video && captureMode == .raw }
+
+    /// What the camera runs at in the current mode.
+    private var cameraRate: Int {
+        switch mode {
+        case .video: return fps
+        case .slowMotion: return slowRate
+        case .timeLapse: return 30
+        case .photo: return 30
+        }
+    }
+
+    private var cameraResolution: Resolution {
+        if mode == .slowMotion { return .hd }
+        return resolution == .openGate && !usesRaw ? .uhd : resolution
+    }
+
+    var shownResolution: Resolution { cameraResolution }
+
+    var availableResolutions: [Resolution] { usesRaw ? Resolution.allCases : [.uhd, .hd] }
+
+    /// Shutter speeds that fit the current mode.
+    var availableShutters: [Int] { shutterSpeeds.filter { mode == .photo || $0 >= cameraRate } }
+
+    /// Portrait width divided by height.
+    var previewAspect: CGFloat {
+        mode == .photo || (usesRaw && resolution == .openGate) ? 3.0 / 4.0 : 9.0 / 16.0
+    }
+
+    func setMode(_ value: CameraMode) {
+        guard !isRecording, !isSaving, value != mode else { return }
+        cancelCountdown()
+        mode = value
+        updateLenses()
+        updateLook()
+        applyFormat()
+    }
+
+    func setPhotoSize(_ value: PhotoSize) {
+        photoSize = value
+        UserDefaults.standard.set(value.rawValue, forKey: "photoSize")
+    }
+
+    func setPhotoRaw(_ value: Bool) {
+        photoRaw = value
+        UserDefaults.standard.set(value, forKey: "photoRaw")
+    }
+
+    func setSlowRate(_ value: Int) {
+        guard !isRecording, value != slowRate else { return }
+        slowRate = value
+        UserDefaults.standard.set(value, forKey: "slowRate")
+        applyFormat()
+    }
+
+    func setLapseInterval(_ value: Double) {
+        guard !isRecording else { return }
+        lapseInterval = value
+        UserDefaults.standard.set(value, forKey: "lapseInterval")
+    }
+
+    private func updateLenses() {
+        lenses = Lens.allCases.filter { lens in
+            guard let device = lens.device else { return false }
+            guard lens == .wide2x else { return true }
+            // 2x uses zoom, which RAW does not allow.
+            return !usesRaw && device.formats.contains { $0.secondaryNativeResolutionZoomFactors.contains(2) }
+        }
+        if !lenses.contains(lens) { lens = lenses.contains(.wide) ? .wide : (lenses.first ?? .wide) }
+    }
+
+    // MARK: Lens, resolution and frame rate
+
+    func setLens(_ value: Lens) {
+        guard !isRecording, value != lens else { return }
+        lens = value
+        UserDefaults.standard.set(value.rawValue, forKey: "lens")
+        applyFormat()
+    }
+
+    func setResolution(_ value: Resolution) {
+        guard !isRecording, value != resolution else { return }
+        resolution = value
+        UserDefaults.standard.set(value.rawValue, forKey: "resolution")
+        applyFormat()
+    }
+
+    func setFPS(_ value: Int) {
+        guard !isRecording, value != fps else { return }
+        fps = value
+        UserDefaults.standard.set(value, forKey: "fps")
+        applyFormat()
+    }
+
+    func setStabilization(_ value: Bool) {
+        guard !isRecording, value != stabilization else { return }
+        stabilization = value
+        UserDefaults.standard.set(value, forKey: "stabilization")
+        applyFormat()
+    }
+
+    func setCaptureMode(_ value: CaptureMode) {
+        guard !isRecording, value != captureMode else { return }
+        captureMode = value
+        UserDefaults.standard.set(value.rawValue, forKey: "captureMode")
+        if value == .raw, fps > 30 {
+            fps = 30
+            UserDefaults.standard.set(30, forKey: "fps")
+        }
+        updateLenses()
+        applyFormat()
+    }
+
+    var availableFrameRates: [Int] { frameRates.filter { captureMode == .standard || $0 <= 30 } }
+
+    private func applyFormat() {
+        let mode = self.mode, raw = usesRaw
+        let lens = self.lens, resolution = cameraResolution, fps = cameraRate
+        let stabilization = self.stabilization
+        isReady = false
+        sessionQueue.async { [self] in
+            do {
+                rawRunning = false
+                rawWanted = raw
+                let device = raw
+                    ? try configureRaw(lens: lens, resolution: resolution, fps: fps)
+                    : mode == .photo ? try configurePhoto(lens: lens)
+                    : try configure(lens: lens, resolution: resolution, fps: fps, stabilization: stabilization)
+                if !session.isRunning { session.startRunning() }
+                DispatchQueue.main.async { self.didConfigure(device, lens: lens) }
+                if raw { sessionQueue.asyncAfter(deadline: .now() + 0.4) { self.startRaw() } }
+            } catch CameraError.noRaw(let name) {
+                DispatchQueue.main.async { self.leaveRaw(CameraError.noRaw(name).localizedDescription) }
+            } catch {
+                let text = error.localizedDescription
+                DispatchQueue.main.async { self.message = text }
+            }
+        }
+    }
+
+    private func configure(lens: Lens, resolution: Resolution, fps: Int, stabilization: Bool) throws -> AVCaptureDevice {
+        guard let device = lens.device else { throw CameraError.noCamera }
+        guard let format = CameraEngine.format(for: device, lens: lens, resolution: resolution, fps: fps) else {
+            throw CameraError.noLogFormat("\(lens.rawValue) at \(resolution.rawValue) \(fps) fps")
+        }
+
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+
+        if session.sessionPreset != .inputPriority { session.sessionPreset = .inputPriority }
+        try useInput(device)
+        if !session.outputs.contains(videoOutput) {
+            guard session.canAddOutput(videoOutput) else { throw CameraError.noCamera }
+            session.addOutput(videoOutput)
+        }
+
+        try device.lockForConfiguration()
+        let tenBit = CameraEngine.isTenBit(format)
+        device.activeFormat = format
+        device.activeColorSpace = tenBit ? .HLG_BT2020 : .sRGB
+        let duration = CMTime(value: 1, timescale: CMTimeScale(fps))
+        device.activeVideoMinFrameDuration = duration
+        device.activeVideoMaxFrameDuration = duration
+        // One tone curve for the whole picture grades better than local HDR processing.
+        if format.isGlobalToneMappingSupported { device.isGlobalToneMappingEnabled = true }
+        device.isSubjectAreaChangeMonitoringEnabled = false
+        setZoom(device, lens: lens)
+        device.unlockForConfiguration()
+
+        try setPixels(tenBit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                      lens: lens)
+
+        if let connection = videoOutput.connection(with: .video), connection.isVideoStabilizationSupported {
+            connection.preferredVideoStabilizationMode = stabilization ? .standard : .off
+        }
+        return device
+    }
+
+    private func useInput(_ device: AVCaptureDevice) throws {
+        guard videoInput?.device != device else { return }
+        let input = try AVCaptureDeviceInput(device: device)
+        let old = videoInput
+        if let old { session.removeInput(old) }
+        guard session.canAddInput(input) else {
+            if let old { session.addInput(old) }
+            throw CameraError.noCamera
+        }
+        session.addInput(input)
+        videoInput = input
+    }
+
+    // MARK: RAW frames
+
+    private func configureRaw(lens: Lens, resolution: Resolution, fps: Int) throws -> AVCaptureDevice {
+        guard let device = lens.device else { throw CameraError.noCamera }
+        do {
+            session.beginConfiguration()
+            defer { session.commitConfiguration() }
+            try useInput(device)
+            session.removeOutput(videoOutput)
+            guard session.canSetSessionPreset(.photo) else { throw CameraError.noRaw(lens.rawValue) }
+            session.sessionPreset = .photo
+            if photoOutput.isAppleProRAWEnabled { photoOutput.isAppleProRAWEnabled = false }
+            photoOutput.maxPhotoQualityPrioritization = .speed
+        }
+        let full = resolution == .openGate
+        dataQueue.async { [self] in
+            // 1080p is scaled down from the 4K cut, which also makes it cleaner.
+            rawSize = full ? (4032, 3024) : (3840, 2160)
+            rawEmpty = 0
+        }
+        if photoOutput.isResponsiveCaptureSupported { photoOutput.isResponsiveCaptureEnabled = true }
+        guard let format = photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
+            AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
+        }) else { throw CameraError.noRaw(lens.rawValue) }
+        rawFormat = format
+
+        try device.lockForConfiguration()
+        setZoom(device, lens: lens)
+        let rate = Double(fps)
+        if device.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= rate && rate <= $0.maxFrameRate + 0.01 }) {
+            // Also stops auto exposure from choosing a shutter slower than one frame.
+            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
+            device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
+        }
+        device.unlockForConfiguration()
+        return device
+    }
+
+    private func startRaw() {
+        guard rawWanted, rawFormat != 0, videoInput != nil, !rawRunning else { return }
+        rawRunning = true
+        rawFailures = 0
+        requestRaw()
+    }
+
+    /// Keeps a few RAW captures running all the time. Runs on sessionQueue.
+    private func requestRaw() {
+        while rawRunning, rawInFlight < rawTarget {
+            guard session.isRunning, photoOutput.connection(with: .video)?.isActive == true,
+                  photoOutput.availableRawPhotoPixelFormatTypes.contains(rawFormat) else {
+                rawRunning = false
+                return
+            }
+            let settings = AVCapturePhotoSettings(rawPixelFormatType: rawFormat)
+            settings.photoQualityPrioritization = .speed
+            settings.flashMode = .off
+            if #available(iOS 18.0, *), photoOutput.isShutterSoundSuppressionSupported {
+                settings.isShutterSoundSuppressionEnabled = true
+            }
+            rawInFlight += 1
+            photoOutput.capturePhoto(with: settings, delegate: self)
+        }
+    }
+
+    private func setRawTarget(_ count: Int) {
+        sessionQueue.async { [self] in
+            rawTarget = count
+            requestRaw()
+        }
+    }
+
+    private func leaveRaw(_ text: String) {
+        guard captureMode == .raw else { return }
+        stopRecording()
+        captureMode = .standard
+        message = text
+        updateLenses()
+        applyFormat()
+    }
+
+    private func setPixels(_ type: OSType, lens: Lens) throws {
+        guard videoOutput.availableVideoPixelFormatTypes.contains(type) else {
+            throw CameraError.noLogFormat(lens.rawValue)
+        }
+        videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: Int(type)]
+    }
+
+    /// Call with the device locked.
+    private func setZoom(_ device: AVCaptureDevice, lens: Lens) {
+        let zoom: CGFloat = lens == .wide2x ? 2 : 1
+        device.videoZoomFactor = min(max(zoom, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+    }
+
+    private static func isTenBit(_ format: AVCaptureDevice.Format) -> Bool {
+        CMFormatDescriptionGetMediaSubType(format.formatDescription) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            && format.supportedColorSpaces.contains(.HLG_BT2020)
+    }
+
+    /// Finds the best format for what the user picked: 10-bit HLG, or 8-bit when slow motion has nothing better.
+    private static func format(for device: AVCaptureDevice, lens: Lens, resolution: Resolution, fps: Int) -> AVCaptureDevice.Format? {
+        func maxRate(_ format: AVCaptureDevice.Format) -> Double {
+            format.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0
+        }
+        func score(_ format: AVCaptureDevice.Format) -> Double {
+            var value = 0.0
+            if isTenBit(format) { value += 1000 }
+            if lens == .wide2x, format.secondaryNativeResolutionZoomFactors.contains(2) { value += 500 }
+            if !format.isVideoBinned { value += 100 }
+            return value - maxRate(format) / 10      // no faster than needed
+        }
+        return device.formats
+            .filter { format in
+                let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+                return size.width == resolution.width && size.height == resolution.height
+                    && (isTenBit(format) || fps > 60)
+                    && format.videoSupportedFrameRateRanges.contains {
+                        $0.minFrameRate <= Double(fps) && Double(fps) <= $0.maxFrameRate + 0.01
+                    }
+            }
+            .max { score($0) < score($1) }
+    }
+
+    // MARK: Photo setup
+
+    private func configurePhoto(lens: Lens) throws -> AVCaptureDevice {
+        guard let device = lens.device else { throw CameraError.noCamera }
+        do {
+            session.beginConfiguration()
+            defer { session.commitConfiguration() }
+            try useInput(device)
+            if !session.outputs.contains(videoOutput), session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
+            guard session.canSetSessionPreset(.photo) else { throw CameraError.noCamera }
+            session.sessionPreset = .photo
+            photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
+            photoOutput.maxPhotoQualityPrioritization = .quality
+        }
+        try setPixels(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, lens: lens)
+        try device.lockForConfiguration()
+        setZoom(device, lens: lens)
+        device.unlockForConfiguration()
+
+        // 48 MP exists on the main camera only, so ask the camera which sizes it has.
+        let sizes = device.activeFormat.supportedMaxPhotoDimensions.sorted { $0.width < $1.width }
+        let usual = CMVideoDimensions(width: 4032, height: 3024)
+        let normal: CMVideoDimensions = sizes.last(where: { $0.width <= 4100 }) ?? sizes.first ?? usual
+        let full: CMVideoDimensions = sizes.last ?? normal
+        photoOutput.maxPhotoDimensions = full
+        let raw = photoOutput.availableRawPhotoPixelFormatTypes.first { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) } ?? 0
+        let flash = photoOutput.supportedFlashModes.contains(.on)
+        DispatchQueue.main.async { [self] in
+            normalPhotoSize = normal
+            fullPhotoSize = full
+            canShoot48 = full.width > 8000 && lens != .wide2x
+            photoFormat = raw
+            canShootRaw = raw != 0
+            hasFlash = flash
+        }
+        return device
+    }
+
+    private func didConfigure(_ device: AVCaptureDevice, lens: Lens) {
+        self.device = device
+        rotation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+        isoRange = device.activeFormat.minISO...device.activeFormat.maxISO
+        canFocus = device.isLockingFocusWithCustomLensPositionSupported
+        lock.lock()
+        aids.mirror = lens == .front
+        aids.plain = mode == .photo
+        clipLevel = 0.80
+        frame = nil
+        lock.unlock()
+        // A new lens starts in auto.
+        updateAids()
+        allAuto()
+        updateStorage()
+        isReady = true
+    }
+
+    // MARK: Manual controls
+
+    private func withDevice(_ change: (AVCaptureDevice) -> Void) {
+        guard let device, (try? device.lockForConfiguration()) != nil else { return }
+        change(device)
+        device.unlockForConfiguration()
+    }
+
+    /// Exposure, white balance and focus back to automatic.
+    func allAuto() {
+        setBrightness(0)
+        setExposureMode(.auto)
+        setAutoWhiteBalance(true)
+        setAutoFocus(true)
+    }
+
+    func setExposureMode(_ value: ExposureMode) {
+        exposureMode = value
+        switch value {
+        case .auto:
+            withDevice { device in
+                if device.isExposurePointOfInterestSupported {
+                    device.exposurePointOfInterest = CGPoint(x: 0.5, y: 0.5)
+                }
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+            }
+        case .shutter:
+            // 180 degree shutter: the natural amount of motion blur.
+            shutter = mode == .photo ? 60 : shutterSpeeds.first { $0 >= cameraRate * 2 } ?? 500
+            applyExposure()
+        case .manual:
+            applyExposure()
+        }
+    }
+
+    /// Exposure compensation in stops, for Auto and Shutter.
+    func setBrightness(_ value: Float) {
+        brightness = value
+        withDevice { device in
+            let safe = min(max(value, device.minExposureTargetBias), device.maxExposureTargetBias)
+            device.setExposureTargetBias(safe, completionHandler: nil)
+        }
+    }
+
+    func setISO(_ value: Float) {
+        iso = value
+        applyExposure()
+    }
+
+    func setShutter(_ value: Int) {
+        shutter = value
+        applyExposure()
+    }
+
+    private func applyExposure() {
+        withDevice { device in
+            guard device.isExposureModeSupported(.custom) else { return }
+            let format = device.activeFormat
+            var duration = CMTime(value: 1, timescale: CMTimeScale(mode == .photo ? shutter : max(shutter, cameraRate)))
+            duration = CMTimeMaximum(format.minExposureDuration, CMTimeMinimum(duration, format.maxExposureDuration))
+            let safeISO = min(max(iso, format.minISO), format.maxISO)
+            device.setExposureModeCustom(duration: duration, iso: safeISO, completionHandler: nil)
+        }
+    }
+
+    /// Keeps exposure, white balance and (in Shutter mode) ISO still during a take.
+    private func lockForTake() {
+        withDevice { device in
+            if exposureMode == .auto, device.isExposureModeSupported(.locked) { device.exposureMode = .locked }
+            if autoWhiteBalance, device.isWhiteBalanceModeSupported(.locked) { device.whiteBalanceMode = .locked }
+        }
+    }
+
+    private func unlockAfterTake() {
+        withDevice { device in
+            if exposureMode == .auto, device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
+            }
+            if autoWhiteBalance, device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                device.whiteBalanceMode = .continuousAutoWhiteBalance
+            }
+        }
+    }
+
+    func setAutoWhiteBalance(_ value: Bool) {
+        autoWhiteBalance = value
+        if value {
+            withDevice { device in
+                if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                    device.whiteBalanceMode = .continuousAutoWhiteBalance
+                }
+            }
+        } else {
+            setKelvin(kelvin)
+        }
+    }
+
+    func setKelvin(_ value: Float) {
+        kelvin = value
+        autoWhiteBalance = false
+        withDevice { device in
+            guard device.isLockingWhiteBalanceWithCustomDeviceGainsSupported else { return }
+            let target = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: value, tint: 0)
+            var gains = device.deviceWhiteBalanceGains(for: target)
+            let limit = device.maxWhiteBalanceGain
+            gains.redGain = min(max(gains.redGain, 1), limit)
+            gains.greenGain = min(max(gains.greenGain, 1), limit)
+            gains.blueGain = min(max(gains.blueGain, 1), limit)
+            device.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
+        }
+    }
+
+    func setAutoFocus(_ value: Bool) {
+        autoFocus = value
+        if value {
+            withDevice { device in
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
+                }
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+            }
+        } else {
+            setFocus(focusPosition)
+        }
+    }
+
+    func setFocus(_ value: Float) {
+        focusPosition = value
+        autoFocus = false
+        withDevice { device in
+            guard device.isLockingFocusWithCustomLensPositionSupported else { return }
+            device.setFocusModeLocked(lensPosition: min(max(value, 0), 1), completionHandler: nil)
+        }
+    }
+
+    /// `point` is 0...1 in the portrait preview, from the top left.
+    func focus(at point: CGPoint) {
+        let x = lens == .front ? 1 - point.x : point.x
+        let sensorPoint = CGPoint(x: point.y, y: 1 - x)
+        withDevice { device in
+            if autoFocus, device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusPointOfInterest = sensorPoint
+                device.focusMode = .continuousAutoFocus
+            }
+            if exposureMode == .auto, !(isRecording && lockWhenRecording), device.isExposurePointOfInterestSupported,
+               device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposurePointOfInterest = sensorPoint
+                device.exposureMode = .continuousAutoExposure
+            }
+        }
+    }
+
+    // MARK: Looks
+
+    func select(_ look: Look?) {
+        selectedLook = look
+        UserDefaults.standard.set(look?.id ?? "none", forKey: "look")
+        updateLook()
+    }
+
+    func setStrength(_ value: Float) {
+        strength = value
+        updateLook()
+    }
+
+    func importLUT(from url: URL) {
+        do {
+            if let look = try luts.importCube(from: url) { select(look) }
+        } catch {
+            message = error.localizedDescription
+        }
+    }
+
+    func deleteLUT(_ look: Look) {
+        if selectedLook == look { select(luts.defaultLook) }
+        luts.delete(look)
+    }
+
+    private func updateLook() {
+        var state = LookState()
+        if let processor, let selectedLook {
+            state.lut = luts.texture(for: selectedLook, device: processor.device)
+        }
+        state.strength = strength
+        lock.lock()
+        look = state
+        lock.unlock()
+    }
+
+    private func updateAids() {
+        lock.lock()
+        aids.zebra = showZebra ? clipLevel : 0
+        aids.peaking = showPeaking
+        lock.unlock()
+    }
+
+    func latestFrame() -> (source: FrameSource, look: LookState, aids: PreviewAids)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let frame else { return nil }
+        return (frame, look, aids)
+    }
+
+    /// A small log picture of the current scene, made off the main thread.
+    private func sampleScene(_ completion: @escaping (ThumbnailScene) -> Void) {
+        guard let current = latestFrame() else { return }
+        switch current.source {
+        case .video(let buffer):
+            DispatchQueue.global(qos: .utility).async {
+                if let scene = ThumbnailScene(frame: buffer, mirror: current.aids.mirror) { completion(scene) }
+            }
+        case .normal(let buffer):
+            DispatchQueue.global(qos: .utility).async {
+                if let scene = ThumbnailScene(frame: buffer, mirror: current.aids.mirror, eightBit: true) { completion(scene) }
+            }
+        case .log(let texture):
+            processor?.shrink(texture, side: ThumbnailScene.side) { pixels in
+                DispatchQueue.global(qos: .utility).async {
+                    completion(ThumbnailScene(logPixels: pixels, mirror: current.aids.mirror))
+                }
+            }
+        }
+    }
+
+    /// Makes a small picture of the current scene with each LUT applied.
+    func makeThumbnails(for looks: [Look], completion: @escaping ([String: CGImage]) -> Void) {
+        let jobs = looks.compactMap { look in luts.table(for: look).map { (look.id, $0) } }
+        sampleScene { scene in
+            var images: [String: CGImage] = ["log": scene.image(with: nil)].compactMapValues { $0 }
+            for (id, table) in jobs { images[id] = scene.image(with: table) }
+            DispatchQueue.main.async { completion(images) }
+        }
+    }
+
+    // MARK: Recording
+
+    /// The big button and the volume buttons.
+    func shutterPressed() {
+        if mode == .photo { photoPressed() } else { toggleRecording() }
+    }
+
+    func toggleRecording() {
+        if isRecording { stopRecording() } else { startRecording() }
+    }
+
+    private func startRecording() {
+        guard isReady, !isSaving, let processor else { return }
+        guard CameraEngine.freeBytes() > 500_000_000 else {
+            message = "Not enough free space to record."
+            return
+        }
+        lock.lock()
+        let currentLook = look
+        lock.unlock()
+        let settings = RecordingSettings(
+            width: Int(cameraResolution.width),
+            height: Int(cameraResolution.height),
+            fps: clipRate,
+            rotationAngle: rotation?.videoRotationAngleForHorizonLevelCapture ?? 90,
+            look: saveLUTInVideo ? currentLook : LookState(),
+            timing: timing,
+            audioSettings: mode != .video || audioOutput.connection(with: .audio) == nil
+                ? nil : audioOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov) as? [String: Any])
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        let kind = (mode == .slowMotion ? "SLOW_" : mode == .timeLapse ? "LAPSE_" : "")
+            + (saveLUTInVideo && selectedLook != nil ? "LUT" : "LOG")
+        let name = "AKAAR_\(kind)_\(formatter.string(from: Date())).mov"
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(name)
+
+        isRecording = true
+        recordSeconds = 0
+        recordStart = Date()
+        if lockWhenRecording { lockForTake() }
+        if usesRaw { setRawTarget(5) }
+        dataQueue.async { [self] in
+            do {
+                recorder = try VideoRecorder(url: url, settings: settings, processor: processor, queue: dataQueue)
+            } catch {
+                let text = error.localizedDescription
+                DispatchQueue.main.async {
+                    self.isRecording = false
+                    self.message = text
+                }
+            }
+        }
+    }
+
+    /// Frame rate of the finished clip. Slow motion and time-lapse play at up to 30.
+    private var clipRate: Int { mode == .video ? fps : min(fps, 30) }
+
+    private var timing: Timing {
+        switch mode {
+        case .slowMotion: return .slow
+        case .timeLapse: return .lapse(interval: lapseInterval)
+        case .video, .photo: return usesRaw ? .even : .live
+        }
+    }
+
+    func stopRecording() {
+        guard isRecording else { return }
+        isRecording = false
+        isSaving = true
+        recordStart = nil
+        unlockAfterTake()
+        setRawTarget(2)
+        beginBackgroundTask()
+        dataQueue.async { [self] in
+            guard let finished = recorder else {
+                DispatchQueue.main.async { self.saveEnded(nil) }
+                return
+            }
+            recorder = nil
+            finished.finish { result in
+                let dropped = finished.droppedFrames
+                switch result {
+                case .success(let url):
+                    self.saveToPhotos(url, dropped: dropped)
+                case .failure(let error):
+                    let text = error.localizedDescription
+                    DispatchQueue.main.async { self.saveEnded(text) }
+                }
+            }
+        }
+    }
+
+    private func saveToPhotos(_ url: URL, dropped: Int) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                DispatchQueue.main.async {
+                    self.saveEnded("Photos access is off. The clip is in Files > On My iPhone > Akaar Cam.")
+                }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges({
+                let options = PHAssetResourceCreationOptions()
+                options.shouldMoveFile = true
+                PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: url, options: options)
+            }, completionHandler: { success, _ in
+                var text: String?
+                if !success {
+                    text = "Could not save to Photos. The clip is in Files > On My iPhone > Akaar Cam."
+                } else if dropped > 5 {
+                    text = "Saved, but the phone missed \(dropped) frames. Try a lower frame rate or resolution."
+                }
+                DispatchQueue.main.async { self.saveEnded(text) }
+            })
+        }
+    }
+
+    // MARK: Photos
+
+    private func photoPressed() {
+        guard isReady, !isSaving else { return }
+        if countdown > 0 { return cancelCountdown() }
+        guard timerSeconds > 0 else { return takePhoto() }
+        countdown = timerSeconds
+        countdownTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.countdown -= 1
+            if self.countdown <= 0 {
+                self.cancelCountdown()
+                self.takePhoto()
+            }
+        }
+    }
+
+    private func cancelCountdown() {
+        countdownTimer?.invalidate()
+        countdownTimer = nil
+        countdown = 0
+    }
+
+    private func takePhoto() {
+        guard mode == .photo, isReady, !isSaving else { return }
+        isSaving = true
+        let raw = photoRaw ? photoFormat : 0
+        let size = photoSize == .full && canShoot48 ? fullPhotoSize : normalPhotoSize
+        let angle = rotation?.videoRotationAngleForHorizonLevelCapture ?? 90
+        let flash = flashOn && hasFlash
+        sessionQueue.async { [self] in
+            guard session.isRunning, let connection = photoOutput.connection(with: .video), connection.isActive else {
+                DispatchQueue.main.async { self.saveEnded("The camera is not ready yet.") }
+                return
+            }
+            if connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
+            let settings: AVCapturePhotoSettings
+            if raw != 0, photoOutput.availableRawPhotoPixelFormatTypes.contains(raw) {
+                settings = AVCapturePhotoSettings(rawPixelFormatType: raw)
+            } else if photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+                settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+            } else {
+                settings = AVCapturePhotoSettings()
+            }
+            settings.maxPhotoDimensions = size
+            settings.photoQualityPrioritization = .quality
+            if photoOutput.supportedFlashModes.contains(.on) { settings.flashMode = flash ? .on : .off }
+            stillLock.lock()
+            stills.insert(settings.uniqueID)
+            stillLock.unlock()
+            photoOutput.capturePhoto(with: settings, delegate: self)
+        }
+    }
+
+    private func isStill(_ id: Int64) -> Bool {
+        stillLock.lock()
+        defer { stillLock.unlock() }
+        return stills.contains(id)
+    }
+
+    private func photoTaken(_ photo: AVCapturePhoto, error: Error?) {
+        guard error == nil, let data = photo.fileDataRepresentation() else {
+            let text = error?.localizedDescription ?? "The photo could not be taken."
+            DispatchQueue.main.async { self.saveEnded(text) }
+            return
+        }
+        let isRaw = photo.isRawPhoto
+        DispatchQueue.main.async { [self] in
+            // ProRAW stays untouched. A normal photo gets the LUT that is on screen.
+            let table = isRaw ? nil : selectedLook.flatMap { luts.table(for: $0) }
+            let strength = self.strength
+            DispatchQueue.global(qos: .userInitiated).async {
+                let graded = table.flatMap { PhotoGrader.grade(data, table: $0, strength: strength) }
+                self.savePhoto(graded ?? data, lutFailed: table != nil && graded == nil)
+            }
+        }
+    }
+
+    private func savePhoto(_ data: Data, lutFailed: Bool) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                DispatchQueue.main.async { self.saveEnded("Allow Photos access in Settings to save photos.") }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil)
+            }, completionHandler: { success, _ in
+                let text = success ? (lutFailed ? "Saved without the LUT." : nil) : "The photo could not be saved."
+                DispatchQueue.main.async { self.saveEnded(text) }
+            })
+        }
+    }
+
+    private func saveEnded(_ text: String?) {
+        isSaving = false
+        if let text { message = text }
+        endBackgroundTask()
+    }
+
+    private func beginBackgroundTask() {
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask { [weak self] in self?.endBackgroundTask() }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    // MARK: Status
+
+    private func startStatusTimer() {
+        guard statusTimer == nil else { return }
+        statusTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.updateStatus()
+        }
+    }
+
+    private func updateStatus() {
+        if let recordStart {
+            let seconds = Int(Date().timeIntervalSince(recordStart))
+            if seconds != recordSeconds { recordSeconds = seconds }
+            dataQueue.async { [self] in
+                guard recorder?.hasFailed == true else { return }
+                DispatchQueue.main.async { self.stopRecording() }
+            }
+        }
+        statusTicks += 1
+        if statusTicks % 20 == 1 { updateStorage() }   // every 5 seconds
+
+        let state = ProcessInfo.processInfo.thermalState
+        let hot = state == .serious || state == .critical
+        if hot != isHot { isHot = hot }
+
+        if let channel = audioOutput.connection(with: .audio)?.audioChannels.first {
+            audioLevel = min(max((channel.averagePowerLevel + 50) / 50, 0), 1)
+        }
+        if showHistogram, statusTicks % 2 == 0 {
+            sampleScene { scene in
+                let bars = scene.histogram(bars: 48)
+                DispatchQueue.main.async { if self.showHistogram { self.histogram = bars } }
+            }
+        }
+        guard let device else { return }
+        if exposureMode == .shutter, !(isRecording && lockWhenRecording) {
+            // iOS has no shutter priority, so ISO is moved towards the metered level here.
+            let offset = device.exposureTargetOffset
+            if abs(offset) > 0.15, offset.isFinite {
+                iso = min(max(device.iso * pow(2, -offset * 0.5), isoRange.lowerBound), isoRange.upperBound)
+                applyExposure()
+            }
+        }
+        if exposureMode == .auto {
+            iso = min(max(device.iso, isoRange.lowerBound), isoRange.upperBound)
+            let seconds = device.exposureDuration.seconds
+            if seconds > 0 {
+                let speed = 1 / seconds
+                shutter = shutterSpeeds.min { abs(Double($0) - speed) < abs(Double($1) - speed) } ?? 50
+            }
+        }
+        if autoWhiteBalance {
+            let gains = device.deviceWhiteBalanceGains
+            let limit = device.maxWhiteBalanceGain
+            // The conversion crashes on values outside 1...max.
+            if [gains.redGain, gains.greenGain, gains.blueGain].allSatisfy({ $0 >= 1 && $0 <= limit }) {
+                let value = device.temperatureAndTintValues(for: gains).temperature
+                kelvin = min(max(value, 2500), 9000)
+            }
+        }
+        if autoFocus { focusPosition = device.lensPosition }
+    }
+
+    private func updateStorage() {
+        let free = CameraEngine.freeBytes()
+        let bytesPerSecond = Int64(RecordingSettings.bitRate(height: Int(cameraResolution.height), fps: clipRate) / 8)
+        let minutes = Int(max(0, free - 200_000_000) / bytesPerSecond / 60)
+        if minutes != minutesLeft { minutesLeft = minutes }
+        if isRecording, free < 200_000_000 {
+            message = "Storage is full. Recording stopped."
+            stopRecording()
+        }
+    }
+
+    private static func freeBytes() -> Int64 {
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        let values = try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage ?? 0
+    }
+
+    @objc private func sessionInterrupted() {
+        DispatchQueue.main.async { self.stopRecording() }
+    }
+
+    @objc private func sessionFailed() {
+        DispatchQueue.main.async { self.stopRecording() }
+        sessionQueue.async { [self] in
+            rawRunning = false
+            rawInFlight = 0
+            if didSetUp, !session.isRunning { session.startRunning() }
+            if rawWanted { startRaw() }
+        }
+    }
+}
+
+// MARK: - Frames from the camera and microphone
+
+extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        if output === videoOutput {
+            guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+            let source: FrameSource
+            switch CVPixelBufferGetPixelFormatType(buffer) {
+            case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: source = .video(buffer)
+            case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: source = .normal(buffer)
+            default: return
+            }
+            lock.lock()
+            frame = source
+            lock.unlock()
+            recorder?.append(source, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        } else {
+            recorder?.appendAudio(sampleBuffer)
+        }
+    }
+}
+
+// MARK: - RAW frames
+
+extension CameraEngine: AVCapturePhotoCaptureDelegate {
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        if isStill(photo.resolvedSettings.uniqueID) {
+            photoTaken(photo, error: error)
+            return
+        }
+        guard error == nil, let raw = photo.pixelBuffer else { return }
+        let time = photo.timestamp
+        let metadata = photo.metadata
+        dataQueue.async { [self] in
+            guard let developed = developer?.develop(raw, metadata: metadata, size: rawSize) else {
+                rawEmpty += 1
+                if rawEmpty == 10 {
+                    DispatchQueue.main.async { self.leaveRaw("This camera has no RAW at this size. Switched to Standard.") }
+                }
+                return
+            }
+            rawEmpty = 0
+            lock.lock()
+            frame = .log(developed.texture)
+            clipLevel = developed.clip
+            if aids.zebra > 0 { aids.zebra = developed.clip }
+            lock.unlock()
+            recorder?.append(.log(developed.texture), at: time)
+
+            rawCount += 1
+            let elapsed = Date().timeIntervalSince(rawCountStart)
+            if elapsed > 1 {
+                let rate = Int((Double(rawCount) / elapsed).rounded())
+                rawCount = 0
+                rawCountStart = Date()
+                DispatchQueue.main.async { self.rawRate = rate }
+            }
+        }
+    }
+
+    /// Always the last call for a capture, also when it failed.
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
+                     error: Error?) {
+        let id = resolvedSettings.uniqueID
+        if isStill(id) {
+            stillLock.lock()
+            stills.remove(id)
+            stillLock.unlock()
+            return
+        }
+        sessionQueue.async { [self] in
+            rawInFlight = max(0, rawInFlight - 1)
+            rawFailures = error == nil ? 0 : rawFailures + 1
+            if rawFailures >= 10 {
+                rawRunning = false
+                DispatchQueue.main.async { self.leaveRaw("RAW capture kept failing. Switched to Standard.") }
+                return
+            }
+            requestRaw()
+        }
+    }
+}

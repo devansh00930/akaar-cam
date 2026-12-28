@@ -1,0 +1,135 @@
+import SwiftUI
+
+struct SettingsSheet: View {
+    @ObservedObject var engine: CameraEngine
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                switch engine.mode {
+                case .photo: photoSettings
+                case .video: videoSettings
+                case .slowMotion: slowMotionSettings
+                case .timeLapse: timeLapseSettings
+                }
+                if engine.mode != .photo {
+                    Section {
+                        Toggle("Lock exposure while recording", isOn: $engine.lockWhenRecording)
+                        Toggle("Save LUT in video", isOn: $engine.saveLUTInVideo)
+                    } footer: {
+                        Text("Save LUT off: the video is flat log and the LUT is only for viewing. On: the LUT is saved in the video.")
+                    }
+                }
+                Section {
+                    NavigationLink("LUT credits") { CreditsView() }
+                }
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .preferredColorScheme(.dark)
+    }
+}
+
+extension SettingsSheet {
+    private var photoSettings: some View {
+        Section {
+            if engine.canShoot48 {
+                Picker("Size", selection: Binding(get: { engine.photoSize }, set: { engine.setPhotoSize($0) })) {
+                    ForEach(PhotoSize.allCases) { Text($0.rawValue).tag($0) }
+                }
+            }
+            if engine.canShootRaw {
+                Toggle("ProRAW", isOn: Binding(get: { engine.photoRaw }, set: { engine.setPhotoRaw($0) }))
+            }
+            if engine.hasFlash { Toggle("Flash", isOn: $engine.flashOn) }
+            Picker("Timer", selection: $engine.timerSeconds) {
+                ForEach(timerChoices, id: \.self) { Text($0 == 0 ? "Off" : "\($0) s").tag($0) }
+            }
+        } footer: {
+            Text("48 MP works on the 1x camera. ProRAW is saved without a LUT.")
+        }
+    }
+
+    @ViewBuilder private var videoSettings: some View {
+        Section {
+            Picker("Capture", selection: Binding(get: { engine.captureMode }, set: { engine.setCaptureMode($0) })) {
+                ForEach(CaptureMode.allCases) { Text($0.rawValue).tag($0) }
+            }
+        } footer: {
+            Text("RAW: log made from sensor data, up to 30 fps, no stabilization, uses more battery. 12 MP records the whole sensor in 4:3. Standard: smoother, up to 60 fps.")
+        }
+        Section {
+            resolutionPicker
+            Picker("Frame rate", selection: Binding(get: { engine.fps }, set: { engine.setFPS($0) })) {
+                ForEach(engine.availableFrameRates, id: \.self) { Text("\($0) fps").tag($0) }
+            }
+            stabilizationToggle.disabled(engine.captureMode == .raw)
+        }
+    }
+
+    private var slowMotionSettings: some View {
+        Section {
+            Picker("Speed", selection: Binding(get: { engine.slowRate }, set: { engine.setSlowRate($0) })) {
+                ForEach(slowMotionRates, id: \.self) { Text("\($0) fps").tag($0) }
+            }
+            stabilizationToggle
+        } footer: {
+            Text("1080p, without sound. The clip is saved already slowed down.")
+        }
+    }
+
+    private var timeLapseSettings: some View {
+        Section {
+            Picker("One frame every", selection: Binding(get: { engine.lapseInterval }, set: { engine.setLapseInterval($0) })) {
+                ForEach(timeLapseIntervals, id: \.self) { Text("\($0.formatted()) s").tag($0) }
+            }
+            resolutionPicker
+        }
+    }
+
+    private var resolutionPicker: some View {
+        Picker("Resolution", selection: Binding(get: { engine.shownResolution }, set: { engine.setResolution($0) })) {
+            ForEach(engine.availableResolutions) { Text($0.rawValue).tag($0) }
+        }
+    }
+
+    private var stabilizationToggle: some View {
+        Toggle("Stabilization", isOn: Binding(get: { engine.stabilization }, set: { engine.setStabilization($0) }))
+    }
+}
+
+/// Needed by the licences of the downloaded LUTs.
+struct CreditsView: View {
+    var body: some View {
+        List {
+            credit("Ektar 100, Gold 200, Pro 400H, Velvia 50, CineStill 800T, Tri-X 400",
+                   "Film simulations from GlassMeter by Glass Works (glass-works.ai). CC BY 4.0")
+            credit("M looks", "M-MODE by Monoproxy Studio (https://m-mode.cam). CC BY 4.0")
+            credit("Slay Neon", "slay (slaycamera.com). CC BY 4.0")
+            credit("Tri-X Classic", "t3mujinpack by João Almeida. MIT License")
+            credit("Other free looks", "Clipabay by Black Ribbon Studios, Lightframes, and motion-pack by ANVE. CC0 1.0")
+            Section {
+                Text("These LUTs were changed to work on log video. Film names belong to their owners, who are not connected to this app.")
+                Link("CC BY 4.0 licence", destination: URL(string: "https://creativecommons.org/licenses/by/4.0/legalcode")!)
+            }
+            .font(.footnote)
+        }
+        .navigationTitle("LUT credits")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func credit(_ title: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.headline)
+            Text(text).font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+}

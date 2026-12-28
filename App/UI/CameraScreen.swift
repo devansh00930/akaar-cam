@@ -1,0 +1,404 @@
+import SwiftUI
+import UIKit
+
+enum Panel: String, CaseIterable, Identifiable {
+    case lut = "LUT"
+    case exposure = "Exposure"
+    case whiteBalance = "WB"
+    case focus = "Focus"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .lut: return "camera.filters"
+        case .exposure: return "plusminus.circle"
+        case .whiteBalance: return "thermometer.medium"
+        case .focus: return "scope"
+        }
+    }
+}
+
+struct CameraScreen: View {
+    @ObservedObject var engine: CameraEngine
+    @ObservedObject var luts: LUTStore
+
+    @State private var panel: Panel?
+    @State private var showSettings = false
+    @State private var focusPoint: CGPoint?
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if engine.permissionDenied {
+                permissionView
+            } else {
+                VStack(spacing: 8) {
+                    topBar
+                    preview
+                    Spacer(minLength: 0)
+                }
+                VStack(spacing: 0) {
+                    Spacer()
+                    controls
+                }
+            }
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsSheet(engine: engine)
+        }
+        .alert("Akaar Cam", isPresented: messageShown) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(engine.message ?? "")
+        }
+    }
+
+    private var messageShown: Binding<Bool> {
+        Binding(get: { engine.message != nil }, set: { if !$0 { engine.message = nil } })
+    }
+
+    // MARK: Top bar
+
+    private var topBar: some View {
+        HStack {
+            Group {
+                if engine.isRecording {
+                    HStack(spacing: 6) {
+                        Circle().fill(.red).frame(width: 9, height: 9)
+                        Text(timeText).monospacedDigit()
+                    }
+                } else {
+                    Text(leftText)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                showSettings = true
+            } label: {
+                HStack(spacing: 6) {
+                    Text(modeText)
+                    Image(systemName: "gearshape.fill")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Color.white.opacity(0.14), in: Capsule())
+            }
+            .disabled(engine.isRecording)
+
+            HStack(spacing: 8) {
+                if engine.isHot {
+                    Image(systemName: "thermometer.high").foregroundStyle(.orange)
+                }
+                if engine.mode == .video { AudioMeter(level: engine.audioLevel) }
+                Text(savedAs)
+                    .fontWeight(.bold)
+                    .foregroundStyle(.yellow)
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .font(.subheadline)
+        .foregroundStyle(.white)
+        .padding(.horizontal, 16)
+        .frame(height: 44)
+    }
+
+    private var leftText: String {
+        if engine.mode == .photo { return "" }
+        return engine.usesRaw ? "RAW \(engine.rawRate) fps" : "\(engine.minutesLeft) min left"
+    }
+
+    private var modeText: String {
+        switch engine.mode {
+        case .photo:
+            return (engine.photoSize == .full && engine.canShoot48 ? PhotoSize.full : .standard).rawValue
+                + (engine.photoRaw && engine.canShootRaw ? "  ProRAW" : "  HEIC")
+        case .video:
+            return "\(engine.shownResolution.rawValue)  \(engine.fps) fps"
+        case .slowMotion:
+            return "1080p  \(engine.slowRate) fps"
+        case .timeLapse:
+            return "1 frame / \(engine.lapseInterval.formatted()) s"
+        }
+    }
+
+    /// What ends up in the file.
+    private var savedAs: String {
+        if engine.mode == .photo {
+            if engine.photoRaw && engine.canShootRaw { return "RAW" }
+            return engine.selectedLook == nil ? "" : "LUT"
+        }
+        return engine.saveLUTInVideo && engine.selectedLook != nil ? "LUT" : "LOG"
+    }
+
+    private var timeText: String {
+        String(format: "%02d:%02d", engine.recordSeconds / 60, engine.recordSeconds % 60)
+    }
+
+    // MARK: Preview
+
+    private var preview: some View {
+        GeometryReader { proxy in
+            ZStack {
+                PreviewView(engine: engine)
+                    .onTapGesture(coordinateSpace: .local) { location in
+                        guard proxy.size.width > 0, proxy.size.height > 0 else { return }
+                        engine.focus(at: CGPoint(x: location.x / proxy.size.width,
+                                                 y: location.y / proxy.size.height))
+                        showFocus(at: location)
+                    }
+                if engine.showGrid { GridLines().allowsHitTesting(false) }
+                if !engine.isReady {
+                    ProgressView()
+                }
+                HStack(alignment: .top) {
+                    assistButtons
+                    Spacer()
+                    if engine.showHistogram { HistogramView(bars: engine.histogram) }
+                }
+                .padding(10)
+                .frame(maxHeight: .infinity, alignment: .top)
+                if engine.countdown > 0 {
+                    Text(String(engine.countdown))
+                        .font(.system(size: 110, weight: .bold))
+                        .foregroundStyle(.white)
+                        .shadow(radius: 8)
+                        .allowsHitTesting(false)
+                }
+                if let focusPoint {
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(.yellow, lineWidth: 1.5)
+                        .frame(width: 72, height: 72)
+                        .position(focusPoint)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+        .aspectRatio(engine.previewAspect, contentMode: .fit)
+    }
+
+    private var assistButtons: some View {
+        VStack(spacing: 10) {
+            assistButton("Zebra", "line.diagonal", isOn: $engine.showZebra)
+            assistButton("Focus peaking", "camera.metering.spot", isOn: $engine.showPeaking)
+            assistButton("Histogram", "chart.bar.fill", isOn: $engine.showHistogram)
+            assistButton("Grid", "grid", isOn: $engine.showGrid)
+            Button { engine.allAuto() } label: {
+                Text("AUTO").font(.system(size: 10, weight: .bold)).assistLook(isOn: false)
+            }
+            .accessibilityLabel("Everything automatic")
+        }
+    }
+
+    private func assistButton(_ name: String, _ icon: String, isOn: Binding<Bool>) -> some View {
+        Button { isOn.wrappedValue.toggle() } label: {
+            Image(systemName: icon).font(.system(size: 15, weight: .semibold)).assistLook(isOn: isOn.wrappedValue)
+        }
+        .accessibilityLabel(name)
+        .accessibilityAddTraits(isOn.wrappedValue ? .isSelected : [])
+    }
+
+    private func showFocus(at point: CGPoint) {
+        focusPoint = point
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+            if focusPoint == point { focusPoint = nil }
+        }
+    }
+
+    // MARK: Controls
+
+    private var controls: some View {
+        VStack(spacing: 14) {
+            if let panel {
+                Group {
+                    switch panel {
+                    case .lut: LUTPanel(engine: engine, luts: luts)
+                    case .exposure: ExposurePanel(engine: engine)
+                    case .whiteBalance: WhiteBalancePanel(engine: engine)
+                    case .focus: FocusPanel(engine: engine)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+
+            HStack(spacing: 10) {
+                ForEach(engine.lenses) { lens in
+                    Button(lens.rawValue) { engine.setLens(lens) }
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(engine.lens == lens ? Color.black : Color.white)
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+                        .background(engine.lens == lens ? Color.yellow : Color.white.opacity(0.16), in: Capsule())
+                }
+                switch engine.mode {
+                case .video:
+                    toggleChip("RAW", isOn: engine.captureMode == .raw) {
+                        engine.setCaptureMode(engine.captureMode == .raw ? .standard : .raw)
+                    }
+                case .photo:
+                    if engine.canShoot48 {
+                        toggleChip("48 MP", isOn: engine.photoSize == .full) {
+                            engine.setPhotoSize(engine.photoSize == .full ? .standard : .full)
+                        }
+                    }
+                    if engine.canShootRaw {
+                        toggleChip("ProRAW", isOn: engine.photoRaw) { engine.setPhotoRaw(!engine.photoRaw) }
+                    }
+                case .slowMotion, .timeLapse:
+                    EmptyView()
+                }
+            }
+            .disabled(engine.isRecording || !engine.isReady)
+
+            if !engine.isRecording {
+                HStack(spacing: 20) {
+                    ForEach(CameraMode.allCases) { mode in
+                        Button(mode.rawValue) { engine.setMode(mode) }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(engine.mode == mode ? Color.yellow : Color.white)
+                            .frame(minHeight: 28)
+                    }
+                }
+                .disabled(engine.isSaving)
+            }
+
+            HStack(spacing: 0) {
+                panelButton(.lut)
+                panelButton(.exposure)
+                RecordButton(isPhoto: engine.mode == .photo, isRecording: engine.isRecording, isSaving: engine.isSaving) {
+                    engine.shutterPressed()
+                }
+                .disabled(!engine.isReady || engine.isSaving)
+                .frame(maxWidth: .infinity)
+                panelButton(.whiteBalance)
+                panelButton(.focus)
+            }
+        }
+        .padding(.top, 14)
+        .padding(.bottom, 6)
+        .background(Color.black.opacity(0.62).ignoresSafeArea(edges: .bottom))
+    }
+
+    private func toggleChip(_ name: String, isOn: Bool, action: @escaping () -> Void) -> some View {
+        Button(name, action: action)
+            .font(.footnote.weight(.bold))
+            .foregroundStyle(isOn ? Color.white : Color.white.opacity(0.7))
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(isOn ? Color.red : Color.clear, in: Capsule())
+            .overlay(Capsule().stroke(Color.white.opacity(0.4), lineWidth: 1))
+            .accessibilityAddTraits(isOn ? .isSelected : [])
+    }
+
+    private func panelButton(_ item: Panel) -> some View {
+        Button {
+            panel = panel == item ? nil : item
+        } label: {
+            VStack(spacing: 4) {
+                Image(systemName: item.icon).font(.title3)
+                Text(item.rawValue).font(.caption2)
+            }
+            .foregroundStyle(panel == item ? Color.yellow : Color.white)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .contentShape(Rectangle())
+        }
+    }
+
+    // MARK: No permission
+
+    private var permissionView: some View {
+        VStack(spacing: 16) {
+            Text("Camera access is off")
+                .font(.title3.bold())
+            Text("Turn it on in Settings to use Akaar Cam.")
+                .foregroundStyle(.secondary)
+            Button("Open Settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding()
+    }
+}
+
+struct RecordButton: View {
+    let isPhoto: Bool
+    let isRecording: Bool
+    let isSaving: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle().stroke(.white, lineWidth: 4).frame(width: 72, height: 72)
+                if isSaving {
+                    ProgressView()
+                } else {
+                    RoundedRectangle(cornerRadius: isRecording ? 7 : 29)
+                        .fill(isPhoto ? Color.white : Color.red)
+                        .frame(width: isRecording ? 30 : 58, height: isRecording ? 30 : 58)
+                }
+            }
+        }
+        .accessibilityLabel(isPhoto ? "Take photo" : isRecording ? "Stop recording" : "Start recording")
+    }
+}
+
+struct AudioMeter: View {
+    let level: Float
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            Capsule().fill(Color.white.opacity(0.2))
+            Capsule()
+                .fill(level > 0.92 ? Color.red : Color.green)
+                .frame(width: 34 * CGFloat(level))
+        }
+        .frame(width: 34, height: 5)
+        .accessibilityLabel("Microphone level")
+    }
+}
+
+extension View {
+    fileprivate func assistLook(isOn: Bool) -> some View {
+        frame(width: 40, height: 40)
+            .foregroundStyle(isOn ? Color.black : Color.white)
+            .background(isOn ? Color.yellow : Color.black.opacity(0.45), in: Circle())
+    }
+}
+
+struct GridLines: View {
+    var body: some View {
+        GeometryReader { proxy in
+            Path { path in
+                for part in [1.0 / 3.0, 2.0 / 3.0] {
+                    path.move(to: CGPoint(x: proxy.size.width * part, y: 0))
+                    path.addLine(to: CGPoint(x: proxy.size.width * part, y: proxy.size.height))
+                    path.move(to: CGPoint(x: 0, y: proxy.size.height * part))
+                    path.addLine(to: CGPoint(x: proxy.size.width, y: proxy.size.height * part))
+                }
+            }
+            .stroke(Color.white.opacity(0.35), lineWidth: 0.7)
+        }
+    }
+}
+
+struct HistogramView: View {
+    let bars: [Float]
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 0) {
+            ForEach(bars.indices, id: \.self) { index in
+                Rectangle().fill(Color.white.opacity(0.85)).frame(width: 2, height: 1 + 41 * CGFloat(bars[index]))
+            }
+        }
+        .frame(width: 96, height: 42, alignment: .bottom)
+        .padding(6)
+        .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityLabel("Histogram")
+    }
+}

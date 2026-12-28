@@ -1,0 +1,443 @@
+{
+"size": 33,
+"looks": [
+{
+"id": "clean.natural",
+"name": "Natural",
+"category": "Clean",
+"offset": 0
+},
+{
+"id": "clean.natural-bright",
+"name": "Natural Bright",
+"category": "Clean",
+"offset": 143748
+},
+{
+"id": "clean.high-key",
+"name": "High Key",
+"category": "Clean",
+"offset": 287496
+},
+{
+"id": "clean.low-key",
+"name": "Low Key",
+"category": "Clean",
+"offset": 431244
+},
+{
+"id": "cinematic.blockbuster",
+"name": "Blockbuster",
+"category": "Cinematic",
+"offset": 574992
+},
+{
+"id": "cinematic.night-drive",
+"name": "Night Drive",
+"category": "Cinematic",
+"offset": 718740
+},
+{
+"id": "cinematic.desert-epic",
+"name": "Desert Epic",
+"category": "Cinematic",
+"offset": 862488
+},
+{
+"id": "cinematic.golden-frame",
+"name": "Golden Frame",
+"category": "Cinematic",
+"offset": 1006236
+},
+{
+"id": "cinematic.drama",
+"name": "Drama",
+"category": "Cinematic",
+"offset": 1149984
+},
+{
+"id": "cinematic.thriller",
+"name": "Thriller",
+"category": "Cinematic",
+"offset": 1293732
+},
+{
+"id": "cinematic.western",
+"name": "Western",
+"category": "Cinematic",
+"offset": 1437480
+},
+{
+"id": "film.slide-chrome",
+"name": "Slide Chrome",
+"category": "Film",
+"offset": 1581228
+},
+{
+"id": "film.soft-print",
+"name": "Soft Print",
+"category": "Film",
+"offset": 1724976
+},
+{
+"id": "film.bleach",
+"name": "Bleach",
+"category": "Film",
+"offset": 1868724
+},
+{
+"id": "teal-orange.to-heavy",
+"name": "TO Heavy",
+"category": "Teal Orange",
+"offset": 2012472
+},
+{
+"id": "teal-orange.to-matte",
+"name": "TO Matte",
+"category": "Teal Orange",
+"offset": 2156220
+},
+{
+"id": "teal-orange.to-skin",
+"name": "TO Skin",
+"category": "Teal Orange",
+"offset": 2299968
+},
+{
+"id": "teal-orange.to-sunset",
+"name": "TO Sunset",
+"category": "Teal Orange",
+"offset": 2443716
+},
+{
+"id": "teal-orange.to-ocean",
+"name": "TO Ocean",
+"category": "Teal Orange",
+"offset": 2587464
+},
+{
+"id": "teal-orange.to-street",
+"name": "TO Street",
+"category": "Teal Orange",
+"offset": 2731212
+},
+{
+"id": "teal-orange.to-action",
+"name": "TO Action",
+"category": "Teal Orange",
+"offset": 2874960
+},
+{
+"id": "podcast.studio-dark",
+"name": "Studio Dark",
+"category": "Podcast",
+"offset": 3018708
+},
+{
+"id": "podcast.red-room",
+"name": "Red Room",
+"category": "Podcast",
+"offset": 3162456
+},
+{
+"id": "podcast.blue-room",
+"name": "Blue Room",
+"category": "Podcast",
+"offset": 3306204
+},
+{
+"id": "podcast.reels-pop",
+"name": "Reels Pop",
+"category": "Podcast",
+"offset": 3449952
+},
+{
+"id": "warm.autumn",
+"name": "Autumn",
+"category": "Warm",
+"offset": 3593700
+},
+{
+"id": "warm.candle",
+"name": "Candle",
+"category": "Warm",
+"offset": 3737448
+},
+{
+"id": "warm.summer",
+"name": "Summer",
+"category": "Warm",
+"offset": 3881196
+},
+{
+"id": "warm.terracotta",
+"name": "Terracotta",
+"category": "Warm",
+"offset": 4024944
+},
+{
+"id": "warm.amber-night",
+"name": "Amber Night",
+"category": "Warm",
+"offset": 4168692
+},
+{
+"id": "warm.marigold",
+"name": "Marigold",
+"category": "Warm",
+"offset": 4312440
+},
+{
+"id": "warm.dusty-road",
+"name": "Dusty Road",
+"category": "Warm",
+"offset": 4456188
+},
+{
+"id": "warm.fireplace",
+"name": "Fireplace",
+"category": "Warm",
+"offset": 4599936
+},
+{
+"id": "cool.moonlight",
+"name": "Moonlight",
+"category": "Cool",
+"offset": 4743684
+},
+{
+"id": "cool.deep-sea",
+"name": "Deep Sea",
+"category": "Cool",
+"offset": 4887432
+},
+{
+"id": "cool.neon-blue",
+"name": "Neon Blue",
+"category": "Cool",
+"offset": 5031180
+},
+{
+"id": "cool.midnight",
+"name": "Midnight",
+"category": "Cool",
+"offset": 5174928
+},
+{
+"id": "vintage.seventies",
+"name": "Seventies",
+"category": "Vintage",
+"offset": 5318676
+},
+{
+"id": "vintage.eighties",
+"name": "Eighties",
+"category": "Vintage",
+"offset": 5462424
+},
+{
+"id": "vintage.faded-rose",
+"name": "Faded Rose",
+"category": "Vintage",
+"offset": 5606172
+},
+{
+"id": "vintage.cross-process",
+"name": "Cross Process",
+"category": "Vintage",
+"offset": 5749920
+},
+{
+"id": "vintage.retro-cinema",
+"name": "Retro Cinema",
+"category": "Vintage",
+"offset": 5893668
+},
+{
+"id": "moody.moody-brown",
+"name": "Moody Brown",
+"category": "Moody",
+"offset": 6037416
+},
+{
+"id": "moody.moody-teal",
+"name": "Moody Teal",
+"category": "Moody",
+"offset": 6181164
+},
+{
+"id": "moody.fog",
+"name": "Fog",
+"category": "Moody",
+"offset": 6324912
+},
+{
+"id": "moody.shadow-play",
+"name": "Shadow Play",
+"category": "Moody",
+"offset": 6468660
+},
+{
+"id": "moody.velvet",
+"name": "Velvet",
+"category": "Moody",
+"offset": 6612408
+},
+{
+"id": "bnw.mono",
+"name": "Mono",
+"category": "B&W",
+"offset": 6756156
+},
+{
+"id": "bnw.red-filter",
+"name": "Red Filter",
+"category": "B&W",
+"offset": 6899904
+},
+{
+"id": "bnw.blue-filter",
+"name": "Blue Filter",
+"category": "B&W",
+"offset": 7043652
+},
+{
+"id": "bnw.noir",
+"name": "Noir",
+"category": "B&W",
+"offset": 7187400
+},
+{
+"id": "bnw.cyanotype",
+"name": "Cyanotype",
+"category": "B&W",
+"offset": 7331148
+},
+{
+"id": "creative.infrared",
+"name": "Infrared",
+"category": "Creative",
+"offset": 7474896
+},
+{
+"id": "creative.pink-leaves",
+"name": "Pink Leaves",
+"category": "Creative",
+"offset": 7618644
+},
+{
+"id": "creative.blue-swap",
+"name": "Blue Swap",
+"category": "Creative",
+"offset": 7762392
+},
+{
+"id": "creative.two-strip",
+"name": "Two Strip",
+"category": "Creative",
+"offset": 7906140
+},
+{
+"id": "creative.night-vision",
+"name": "Night Vision",
+"category": "Creative",
+"offset": 8049888
+},
+{
+"id": "creative.red-alert",
+"name": "Red Alert",
+"category": "Creative",
+"offset": 8193636
+},
+{
+"id": "creative.deep-blue",
+"name": "Deep Blue",
+"category": "Creative",
+"offset": 8337384
+},
+{
+"id": "creative.gold-plate",
+"name": "Gold Plate",
+"category": "Creative",
+"offset": 8481132
+},
+{
+"id": "creative.purple-haze",
+"name": "Purple Haze",
+"category": "Creative",
+"offset": 8624880
+},
+{
+"id": "creative.cyber-pink",
+"name": "Cyber Pink",
+"category": "Creative",
+"offset": 8768628
+},
+{
+"id": "creative.cyber-teal",
+"name": "Cyber Teal",
+"category": "Creative",
+"offset": 8912376
+},
+{
+"id": "creative.miami",
+"name": "Miami",
+"category": "Creative",
+"offset": 9056124
+},
+{
+"id": "creative.lava",
+"name": "Lava",
+"category": "Creative",
+"offset": 9199872
+},
+{
+"id": "creative.mint",
+"name": "Mint",
+"category": "Creative",
+"offset": 9343620
+},
+{
+"id": "creative.coffee-print",
+"name": "Coffee Print",
+"category": "Creative",
+"offset": 9487368
+},
+{
+"id": "creative.moon-silver",
+"name": "Moon Silver",
+"category": "Creative",
+"offset": 9631116
+},
+{
+"id": "creative.acid",
+"name": "Acid",
+"category": "Creative",
+"offset": 9774864
+},
+{
+"id": "creative.day-for-night",
+"name": "Day for Night",
+"category": "Creative",
+"offset": 9918612
+},
+{
+"id": "creative.only-red",
+"name": "Only Red",
+"category": "Creative",
+"offset": 10062360
+},
+{
+"id": "creative.only-blue",
+"name": "Only Blue",
+"category": "Creative",
+"offset": 10206108
+},
+{
+"id": "creative.overcooked",
+"name": "Overcooked",
+"category": "Creative",
+"offset": 10349856
+}
+]
+}

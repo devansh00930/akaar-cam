@@ -1,0 +1,306 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Must match FrameUniforms in FrameProcessor.swift
+struct FrameUniforms {
+    float useLUT;    // 1 = apply LUT, 0 = flat log
+    float strength;  // 0...1
+    float lutSize;   // points per side
+    float mirror;    // 1 = mirror the preview
+    float zebra;     // log level where zebra starts, 0 = off
+    float peaking;   // 1 = mark sharp edges
+    float bt601;     // 1 = 8-bit frame uses the BT.601 matrix
+    float plain;     // 1 = photo mode: no LUT means the normal picture
+};
+
+// HLG signal -> scene light
+static float hlgToScene(float v) {
+    v = clamp(v, 0.0f, 1.09f);
+    if (v <= 0.5f) { return v * v / 3.0f; }
+    return (exp((v - 0.55991073f) / 0.17883277f) + 0.28466892f) / 12.0f;
+}
+
+// Apple Log curve
+static float sceneToLog(float r) {
+    if (r >= 0.01f) { return 0.08550479f * log2(r + 0.00964052f) + 0.69336945f; }
+    float d = max(r + 0.05641088f, 0.0f);
+    return 47.28711236f * d * d;
+}
+
+// 10-bit video-range YCbCr (BT.2020, HLG) -> flat log RGB
+static float3 cameraToLog(float ySample, float2 cSample) {
+    float y = (ySample * 1023.984375f - 64.0f) / 876.0f;
+    float2 c = (cSample * 1023.984375f - 512.0f) / 896.0f;
+    float r = y + 1.4746f * c.y;
+    float g = y - 0.16455313f * c.x - 0.57135313f * c.y;
+    float b = y + 1.8814f * c.x;
+    // 3.774 puts 18% grey at 0.18
+    return float3(sceneToLog(hlgToScene(r) * 3.774f),
+                  sceneToLog(hlgToScene(g) * 3.774f),
+                  sceneToLog(hlgToScene(b) * 3.774f));
+}
+
+// Normal 8-bit picture (photo, slow motion) -> RGB
+static float3 normalRGB(float ySample, float2 cSample, constant FrameUniforms &u) {
+    float2 c = (cSample * 255.0f - 128.0f) / 255.0f;
+    float3 rgb = u.bt601 > 0.5f
+        ? float3(ySample + 1.402f * c.y, ySample - 0.344136f * c.x - 0.714136f * c.y, ySample + 1.772f * c.x)
+        : float3(ySample + 1.5748f * c.y, ySample - 0.187324f * c.x - 0.468124f * c.y, ySample + 1.8556f * c.x);
+    return clamp(rgb, 0.0f, 1.0f);
+}
+
+// Undoes the "Natural" look, so every LUT also works on normal pictures
+static float normalToScene(float v) {
+    float x = v * 3.2179972f * 0.3488713f / (3.2179972f + 0.3488713f - v * 3.2179972f);
+    return pow(max(x, 0.0f), 1.1363636f);
+}
+
+static float3 normalToLog(float3 rgb) {
+    float3 s = float3(normalToScene(rgb.x), normalToScene(rgb.y), normalToScene(rgb.z));
+    return float3(sceneToLog(dot(s, float3(0.627404f, 0.329283f, 0.043313f))),
+                  sceneToLog(dot(s, float3(0.069097f, 0.919540f, 0.011362f))),
+                  sceneToLog(dot(s, float3(0.016392f, 0.088013f, 0.895595f))));
+}
+
+static float3 applyLook(float3 logRGB, texture3d<float, access::sample> lut, constant FrameUniforms &u) {
+    constexpr sampler s3(coord::normalized, address::clamp_to_edge, filter::linear);
+    float3 v = clamp(logRGB, 0.0f, 1.0f);
+    if (u.useLUT < 0.5f) { return v; }
+    float3 p = (v * (u.lutSize - 1.0f) + 0.5f) / u.lutSize;
+    float3 graded = lut.sample(s3, p).rgb;
+    return mix(v, graded, u.strength);
+}
+
+// ---------- RAW: sensor data -> flat log RGB ----------
+
+// Must match RawUniforms in RawDeveloper.swift
+struct RawUniforms {
+    float4 row0;       // white-balanced camera RGB -> BT.2020
+    float4 row1;
+    float4 row2;
+    float4 gain;       // rgb: white balance, w: exposure
+    float4 vignette;   // k0...k3
+    float4 lens;       // k4, centre x, centre y, 1 / (max distance squared), w = 0 turns it off
+    uint2 crop;        // first sensor pixel of the picture
+    uint2 red;         // where the red pixel sits in each 2x2 block
+    float black;
+    float invRange;
+    float2 unused;
+};
+
+// One sensor pixel, white balanced. Clipped at 1, so blown highlights stay white.
+static float rawPixel(texture2d<ushort, access::read> raw, constant RawUniforms &u, int2 p) {
+    int2 last = int2(int(raw.get_width()) - 1, int(raw.get_height()) - 1);
+    p = int2(abs(p.x), abs(p.y));                       // mirror at the edges keeps the colour pattern
+    if (p.x > last.x) { p.x = 2 * last.x - p.x; }
+    if (p.y > last.y) { p.y = 2 * last.y - p.y; }
+    bool redColumn = uint(p.x & 1) == u.red.x;
+    bool redRow = uint(p.y & 1) == u.red.y;
+    float gain = redColumn == redRow ? (redRow ? u.gain.x : u.gain.z) : u.gain.y;
+    float v = float(raw.read(uint2(uint(p.x), uint(p.y))).r);
+    return min((v - u.black) * u.invRange * gain, 1.0f);
+}
+
+// Stops guessed colours from overshooting at hard edges (coloured outlines)
+static float keepNear(float v, float low, float high) {
+    float room = 0.15f * (high - low);
+    return clamp(v, low - min(room, 0.5f * max(low, 0.0f)), high + room);
+}
+
+// Demosaic after Malvar, He and Cutler (2004)
+kernel void developRaw(texture2d<ushort, access::read> raw [[texture(0)]],
+                       texture2d<float, access::write> out [[texture(1)]],
+                       constant RawUniforms &u             [[buffer(0)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= out.get_width() || gid.y >= out.get_height()) { return; }
+    int2 p = int2(int(gid.x + u.crop.x), int(gid.y + u.crop.y));
+    float c  = rawPixel(raw, u, p);
+    float l  = rawPixel(raw, u, p + int2(-1, 0)), r  = rawPixel(raw, u, p + int2(1, 0));
+    float t  = rawPixel(raw, u, p + int2(0, -1)), b  = rawPixel(raw, u, p + int2(0, 1));
+    float across = rawPixel(raw, u, p + int2(-2, 0)) + rawPixel(raw, u, p + int2(2, 0));
+    float down   = rawPixel(raw, u, p + int2(0, -2)) + rawPixel(raw, u, p + int2(0, 2));
+    float c1 = rawPixel(raw, u, p + int2(-1, -1)), c2 = rawPixel(raw, u, p + int2(1, -1));
+    float c3 = rawPixel(raw, u, p + int2(-1, 1)),  c4 = rawPixel(raw, u, p + int2(1, 1));
+    float corners = c1 + c2 + c3 + c4;
+
+    bool redColumn = uint(p.x & 1) == u.red.x;
+    bool redRow = uint(p.y & 1) == u.red.y;
+    float3 cam;
+    if (redColumn == redRow) {
+        float green = (4.0f * c + 2.0f * (l + r + t + b) - across - down) / 8.0f;
+        float other = (6.0f * c + 2.0f * corners - 1.5f * (across + down)) / 8.0f;
+        green = keepNear(green, min(min(l, r), min(t, b)), max(max(l, r), max(t, b)));
+        other = keepNear(other, min(min(c1, c2), min(c3, c4)), max(max(c1, c2), max(c3, c4)));
+        cam = redRow ? float3(c, green, other) : float3(other, green, c);
+    } else {
+        float sideways = (5.0f * c + 4.0f * (l + r) - across - corners + 0.5f * down) / 8.0f;
+        float upright  = (5.0f * c + 4.0f * (t + b) - down - corners + 0.5f * across) / 8.0f;
+        sideways = keepNear(sideways, min(l, r), max(l, r));
+        upright = keepNear(upright, min(t, b), max(t, b));
+        cam = redRow ? float3(sideways, c, upright) : float3(upright, c, sideways);
+    }
+    cam = clamp(cam, -0.01f, 1.0f);
+
+    float light = u.gain.w;
+    if (u.lens.w > 0.0f) {
+        float2 d = float2(float(p.x) - u.lens.y, float(p.y) - u.lens.z);
+        float r2 = dot(d, d) * u.lens.w;
+        light *= 1.0f + r2 * (u.vignette.x + r2 * (u.vignette.y + r2 * (u.vignette.z + r2 * (u.vignette.w + r2 * u.lens.x))));
+    }
+    float3 scene = float3(dot(u.row0.xyz, cam), dot(u.row1.xyz, cam), dot(u.row2.xyz, cam)) * light;
+    out.write(float4(sceneToLog(scene.x), sceneToLog(scene.y), sceneToLog(scene.z), 1.0f), gid);
+}
+
+// A small copy of a developed frame, for LUT thumbnails and the histogram
+kernel void shrinkLog(texture2d<float, access::sample> in [[texture(0)]],
+                      device float4 *out                  [[buffer(0)]],
+                      constant uint &side                 [[buffer(1)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float w = float(in.get_width()), h = float(in.get_height());
+    float a = (float(gid.x) + 0.5f) / float(side), d = (float(gid.y) + 0.5f) / float(side);
+    float2 uv = float2(0.5f + (d - 0.5f) * h / w, 1.0f - a);     // middle square, turned to portrait
+    out[gid.y * side + gid.x] = float4(clamp(in.sample(s, uv).rgb, 0.0f, 1.0f), 1.0f);
+}
+
+// ---------- recording: 10-bit Rec.709-tagged out ----------
+static float lumaOf(float3 rgb) { return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)); }
+
+static float4 lumaCode(float3 rgb) {
+    return float4(round(64.0f + 876.0f * lumaOf(rgb)) * 64.0f / 65535.0f, 0.0f, 0.0f, 1.0f);
+}
+
+static float4 chromaCode(float3 rgb) {
+    float y = lumaOf(rgb);
+    float cb = (rgb.z - y) / 1.8556f;
+    float cr = (rgb.x - y) / 1.5748f;
+    return float4(round(512.0f + 896.0f * cb) * 64.0f / 65535.0f,
+                  round(512.0f + 896.0f * cr) * 64.0f / 65535.0f, 0.0f, 1.0f);
+}
+
+kernel void recordFrame(texture2d<float, access::sample> yIn   [[texture(0)]],
+                        texture2d<float, access::sample> cIn   [[texture(1)]],
+                        texture2d<float, access::write>  yOut  [[texture(2)]],
+                        texture2d<float, access::write>  cOut  [[texture(3)]],
+                        texture3d<float, access::sample> lut   [[texture(4)]],
+                        constant FrameUniforms &u              [[buffer(0)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    if (gid.x >= cOut.get_width() || gid.y >= cOut.get_height()) { return; }
+    float2 size = float2(float(yOut.get_width()), float(yOut.get_height()));
+    float3 sum = float3(0.0f);
+    for (uint j = 0; j < 2; j++) {
+        for (uint i = 0; i < 2; i++) {
+            uint2 p = uint2(gid.x * 2 + i, gid.y * 2 + j);
+            float2 uv = (float2(float(p.x), float(p.y)) + 0.5f) / size;
+            float3 rgb = applyLook(cameraToLog(yIn.sample(s, uv).r, cIn.sample(s, uv).rg), lut, u);
+            yOut.write(lumaCode(rgb), p);
+            sum += rgb;
+        }
+    }
+    cOut.write(chromaCode(sum * 0.25f), gid);
+}
+
+kernel void recordNormal(texture2d<float, access::sample> yIn   [[texture(0)]],
+                         texture2d<float, access::sample> cIn   [[texture(1)]],
+                         texture2d<float, access::write>  yOut  [[texture(2)]],
+                         texture2d<float, access::write>  cOut  [[texture(3)]],
+                         texture3d<float, access::sample> lut   [[texture(4)]],
+                         constant FrameUniforms &u              [[buffer(0)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    if (gid.x >= cOut.get_width() || gid.y >= cOut.get_height()) { return; }
+    float2 size = float2(float(yOut.get_width()), float(yOut.get_height()));
+    float3 sum = float3(0.0f);
+    for (uint j = 0; j < 2; j++) {
+        for (uint i = 0; i < 2; i++) {
+            uint2 p = uint2(gid.x * 2 + i, gid.y * 2 + j);
+            float2 uv = (float2(float(p.x), float(p.y)) + 0.5f) / size;
+            float3 rgb = applyLook(normalToLog(normalRGB(yIn.sample(s, uv).r, cIn.sample(s, uv).rg, u)), lut, u);
+            yOut.write(lumaCode(rgb), p);
+            sum += rgb;
+        }
+    }
+    cOut.write(chromaCode(sum * 0.25f), gid);
+}
+
+kernel void recordLog(texture2d<float, access::sample> in    [[texture(0)]],
+                      texture2d<float, access::write>  yOut  [[texture(2)]],
+                      texture2d<float, access::write>  cOut  [[texture(3)]],
+                      texture3d<float, access::sample> lut   [[texture(4)]],
+                      constant FrameUniforms &u              [[buffer(0)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    if (gid.x >= cOut.get_width() || gid.y >= cOut.get_height()) { return; }
+    float2 size = float2(float(yOut.get_width()), float(yOut.get_height()));
+    float3 sum = float3(0.0f);
+    for (uint j = 0; j < 2; j++) {
+        for (uint i = 0; i < 2; i++) {
+            uint2 p = uint2(gid.x * 2 + i, gid.y * 2 + j);
+            float2 uv = (float2(float(p.x), float(p.y)) + 0.5f) / size;
+            float3 rgb = applyLook(in.sample(s, uv).rgb, lut, u);
+            yOut.write(lumaCode(rgb), p);
+            sum += rgb;
+        }
+    }
+    cOut.write(chromaCode(sum * 0.25f), gid);
+}
+
+// ---------- preview ----------
+struct PreviewVertex {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex PreviewVertex previewVertex(uint id [[vertex_id]]) {
+    float2 p = float2(id == 1 ? 3.0f : -1.0f, id == 2 ? 3.0f : -1.0f);
+    PreviewVertex o;
+    o.position = float4(p.x, p.y, 0.0f, 1.0f);
+    o.uv = float2((p.x + 1.0f) * 0.5f, (1.0f - p.y) * 0.5f);
+    return o;
+}
+
+static float2 sensorUV(float2 uv, constant FrameUniforms &u) {
+    float px = u.mirror > 0.5f ? 1.0f - uv.x : uv.x;
+    return float2(uv.y, 1.0f - px);   // sensor is landscape, screen is portrait
+}
+
+static float3 finishPreview(float3 logRGB, float4 position, texture3d<float, access::sample> lut, constant FrameUniforms &u) {
+    float3 rgb = applyLook(logRGB, lut, u);
+    float level = max(logRGB.x, max(logRGB.y, logRGB.z));
+    if (u.peaking > 0.5f && fwidth(lumaOf(logRGB)) > 0.035f) { rgb = float3(1.0f, 0.15f, 0.1f); }
+    if (u.zebra > 0.0f && level > u.zebra && fract((position.x + position.y) / 18.0f) < 0.5f) { rgb = float3(0.0f); }
+    return rgb;
+}
+
+fragment float4 previewFragment(PreviewVertex in [[stage_in]],
+                                texture2d<float, access::sample> yIn [[texture(0)]],
+                                texture2d<float, access::sample> cIn [[texture(1)]],
+                                texture3d<float, access::sample> lut [[texture(2)]],
+                                constant FrameUniforms &u            [[buffer(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = sensorUV(in.uv, u);
+    return float4(finishPreview(cameraToLog(yIn.sample(s, uv).r, cIn.sample(s, uv).rg), in.position, lut, u), 1.0f);
+}
+
+fragment float4 previewLogFragment(PreviewVertex in [[stage_in]],
+                                   texture2d<float, access::sample> frame [[texture(0)]],
+                                   texture3d<float, access::sample> lut   [[texture(2)]],
+                                   constant FrameUniforms &u              [[buffer(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    return float4(finishPreview(frame.sample(s, sensorUV(in.uv, u)).rgb, in.position, lut, u), 1.0f);
+}
+
+// Without a LUT this shows the normal picture, because photos are not saved in log.
+fragment float4 previewNormalFragment(PreviewVertex in [[stage_in]],
+                                      texture2d<float, access::sample> yIn [[texture(0)]],
+                                      texture2d<float, access::sample> cIn [[texture(1)]],
+                                      texture3d<float, access::sample> lut [[texture(2)]],
+                                      constant FrameUniforms &u            [[buffer(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = sensorUV(in.uv, u);
+    float3 normal = normalRGB(yIn.sample(s, uv).r, cIn.sample(s, uv).rg, u);
+    float3 rgb = finishPreview(normalToLog(normal), in.position, lut, u);
+    bool plain = u.useLUT < 0.5f && u.plain > 0.5f;
+    return float4(plain ? normal : rgb, 1.0f);
+}
