@@ -25,6 +25,8 @@ Free Apple ID par app 7 din chalti hai. Uske baad step 2 dobara karo.
 - Curve: Apple Log wala, colour primaries: BT.2020
 - File par Rec.709 tag hai, taaki editor colours ko apne aap na badle
 - **RAW mode:** camera se 14-bit sensor frames leta hai aur app unhe khud log mein develop karti hai. 30 fps tak. Phone zyada garam hoga, stabilization nahi hai.
+- **Flip camera:** gol camera button front aur back ke beech badalta hai. App hamesha back camera par khulti hai.
+- **Noise reduction:** Settings mein, pehle se on. Kam light ka grain kam karta hai. Slo-mo aur photo mein nahi lagta.
 - **Standard mode:** Apple ka 10-bit HDR (HLG) video log curve mein badalta hai. 60 fps tak, smooth.
 
 Editing: `Akaar_LUTs_cube` pack ki koi bhi .cube LUT clip par lagao

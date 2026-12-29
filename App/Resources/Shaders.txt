@@ -163,6 +163,172 @@ kernel void shrinkLog(texture2d<float, access::sample> in [[texture(0)]],
     out[gid.y * side + gid.x] = float4(clamp(in.sample(s, uv).rgb, 0.0f, 1.0f), 1.0f);
 }
 
+// ---------- noise reduction ----------
+
+// Must match CalmUniforms in NoiseReducer.swift
+struct CalmUniforms {
+    float4 noiseLow;   // usual difference between two frames of a still scene, at 8 brightness steps
+    float4 noiseHigh;
+    float blend;       // how much of the last frame is kept where nothing moves, 0 = no last frame
+    float smoothing;   // how much is smoothed inside the frame where something moves
+    float2 unused;
+};
+
+static float usualNoise(float level, constant CalmUniforms &u) {
+    float x = clamp(level, 0.0f, 1.0f) * 7.0f;
+    int i = min(int(x), 6);
+    float a = i < 4 ? u.noiseLow[i] : u.noiseHigh[i - 4];
+    float b = i < 3 ? u.noiseLow[i + 1] : u.noiseHigh[i - 3];
+    return mix(a, b, x - float(i));
+}
+
+// Works on camera planes. Still areas are averaged over time, moving areas only a little inside the frame.
+kernel void calmFrame(texture2d<float, access::sample> yIn   [[texture(0)]],
+                      texture2d<float, access::sample> cIn   [[texture(1)]],
+                      texture2d<float, access::sample> yOld  [[texture(2)]],
+                      texture2d<float, access::sample> cOld  [[texture(3)]],
+                      texture2d<float, access::write>  yOut  [[texture(4)]],
+                      texture2d<float, access::write>  cOut  [[texture(5)]],
+                      constant CalmUniforms &u               [[buffer(0)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    if (gid.x >= cOut.get_width() || gid.y >= cOut.get_height()) { return; }
+    float2 cStep = 1.0f / float2(float(cOut.get_width()), float(cOut.get_height()));   // one step = 2 luma pixels
+    float2 uv = (float2(float(gid.x), float(gid.y)) + 0.5f) * cStep;
+    float near[9];
+    float2 nearC[9];
+    float moved = 0.0f, level = 0.0f;
+    for (int i = 0; i < 9; i++) {
+        float2 at = uv + float2(float(i % 3 - 1), float(i / 3 - 1)) * cStep;
+        near[i] = yIn.sample(s, at).r;                  // middle of a 2x2 block, so this is its average
+        nearC[i] = cIn.sample(s, at).rg;
+        level += near[i];
+        moved += abs(near[i] - yOld.sample(s, at).r);
+    }
+    level /= 9.0f;
+    float noise = usualNoise(level, u);
+    float2 c = nearC[4];
+    float2 oldC = cOld.sample(s, uv).rg;
+    float still = 1.0f - smoothstep(1.5f, 2.6f, moved / 9.0f / noise);
+    float keep = u.blend * still;
+    float smoothPart = u.smoothing * (1.0f - 0.6f * keep);
+    float range = 1.0f / (2.0f * noise * noise * 4.0f);
+    // Lone bright or dark dots are noise: real lines continue in a neighbour.
+    float low = min(min(min(near[0], near[1]), min(near[2], near[3])), min(min(near[5], near[6]), min(near[7], near[8])));
+    float high = max(max(max(near[0], near[1]), max(near[2], near[3])), max(max(near[5], near[6]), max(near[7], near[8])));
+    float middle = clamp(near[4], low, high);
+    float room = 0.7f * noise;
+
+    for (uint j = 0; j < 2; j++) {
+        for (uint i = 0; i < 2; i++) {
+            uint2 p = uint2(gid.x * 2 + i, gid.y * 2 + j);
+            float2 at = (float2(float(p.x), float(p.y)) + 0.5f) * cStep * 0.5f;
+            float y = mix(yIn.sample(s, at).r, clamp(yIn.sample(s, at).r, low - room, high + room), min(1.0f, u.smoothing * 2.0f));
+            float sum = y, weight = 1.0f;
+            for (int k = 0; k < 9; k++) {
+                float d = near[k] - middle;
+                float w = exp(-d * d * range);
+                sum += near[k] * w;
+                weight += w;
+            }
+            float e = middle - y;                      // real detail inside the block stays
+            float soft = mix(y, sum / weight, smoothPart * exp(-e * e * range * 0.5f));
+            yOut.write(float4(mix(soft, yOld.sample(s, at).r, keep), 0.0f, 0.0f, 1.0f), p);
+        }
+    }
+    float2 sumC = c;
+    float weightC = 1.0f;
+    for (int k = 0; k < 9; k++) {
+        float2 d = nearC[k] - c;
+        float dy = near[k] - near[4];
+        float w = exp(-(dot(d, d) + dy * dy) * range);
+        sumC += nearC[k] * w;
+        weightC += w;
+    }
+    float2 softC = mix(c, sumC / weightC, min(1.0f, smoothPart * 1.6f));
+    float2 dc = abs(c - oldC);
+    float stillC = 1.0f - smoothstep(2.0f, 4.0f, max(dc.x, dc.y) / noise);
+    cOut.write(float4(mix(softC, oldC, keep * stillC), 0.0f, 1.0f), gid);
+}
+
+// The same for developed RAW frames, which are already log RGB.
+kernel void calmLog(texture2d<float, access::sample> in   [[texture(0)]],
+                    texture2d<float, access::sample> old  [[texture(2)]],
+                    texture2d<float, access::write>  out  [[texture(4)]],
+                    constant CalmUniforms &u              [[buffer(0)]],
+                    uint2 gid [[thread_position_in_grid]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 size = float2(float(out.get_width()), float(out.get_height()));
+    if (gid.x * 2 + 1 >= out.get_width() || gid.y * 2 + 1 >= out.get_height()) { return; }
+    float2 uv = (float2(float(gid.x), float(gid.y)) * 2.0f + 1.0f) / size;
+    float3 near[9];
+    float light[9];
+    float moved = 0.0f, level = 0.0f, low = 10.0f, high = -10.0f;
+    for (int i = 0; i < 9; i++) {
+        float2 at = uv + float2(float(i % 3 - 1), float(i / 3 - 1)) * 2.0f / size;
+        near[i] = in.sample(s, at).rgb;
+        light[i] = dot(near[i], float3(0.2126f, 0.7152f, 0.0722f));
+        level += light[i];
+        moved += abs(light[i] - dot(old.sample(s, at).rgb, float3(0.2126f, 0.7152f, 0.0722f)));
+        if (i != 4) {
+            low = min(low, light[i]);
+            high = max(high, light[i]);
+        }
+    }
+    float noise = usualNoise(level / 9.0f, u);
+    float keep = u.blend * (1.0f - smoothstep(1.5f, 2.6f, moved / 9.0f / noise));
+    float smoothPart = u.smoothing * (1.0f - 0.6f * keep);
+    float range = 1.0f / (2.0f * noise * noise * 4.0f);
+    float middle = clamp(light[4], low, high);
+    float room = 0.7f * noise;
+    float3 sum = float3(0.0f);
+    float weight = 0.0001f;
+    for (int k = 0; k < 9; k++) {
+        float d = light[k] - middle;
+        float w = exp(-d * d * range);
+        sum += near[k] * w;
+        weight += w;
+    }
+    float3 average = sum / weight;
+    float averageLight = dot(average, float3(0.2126f, 0.7152f, 0.0722f));
+    float3 averageTint = average - averageLight;
+    for (uint j = 0; j < 2; j++) {
+        for (uint i = 0; i < 2; i++) {
+            uint2 p = uint2(gid.x * 2 + i, gid.y * 2 + j);
+            float2 at = (float2(float(p.x), float(p.y)) + 0.5f) / size;
+            float3 rgb = in.sample(s, at).rgb;
+            float y = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+            float3 tint = rgb - y;
+            float e = middle - y;
+            float near1 = exp(-e * e * range * 0.5f);
+            y = mix(y, clamp(y, low - room, high + room), min(1.0f, u.smoothing * 2.0f));
+            y = mix(y, averageLight, smoothPart * 0.9f * near1);
+            tint = mix(tint, averageTint, min(1.0f, smoothPart * 1.5f) * near1);
+            out.write(float4(mix(tint + y, old.sample(s, at).rgb, keep), 1.0f), p);
+        }
+    }
+}
+
+// Brightness and frame difference at a grid of points. The app finds the usual noise from this.
+kernel void measureFrame(texture2d<float, access::sample> now [[texture(0)]],
+                         texture2d<float, access::sample> old [[texture(2)]],
+                         device float2 *out                   [[buffer(0)]],
+                         constant uint2 &grid                 [[buffer(1)]],
+                         constant float4 &light               [[buffer(2)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 size = float2(float(now.get_width()), float(now.get_height()));
+    float2 at = floor((float2(float(gid.x), float(gid.y)) + 0.5f) / float2(float(grid.x), float(grid.y)) * size * 0.5f) * 2.0f + 1.0f;
+    float level = 0.0f, moved = 0.0f;
+    for (int i = 0; i < 9; i++) {
+        float2 uv = (at + float2(float(i % 3 - 1), float(i / 3 - 1)) * 2.0f) / size;
+        float a = dot(now.sample(s, uv), light);
+        level += a;
+        moved += abs(a - dot(old.sample(s, uv), light));
+    }
+    out[gid.y * grid.x + gid.x] = float2(level, moved) / 9.0f;
+}
+
 // ---------- recording: 10-bit Rec.709-tagged out ----------
 static float lumaOf(float3 rgb) { return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)); }
 

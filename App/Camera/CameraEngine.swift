@@ -22,6 +22,7 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published private(set) var fps: Int
     @Published private(set) var stabilization: Bool
     @Published private(set) var lenses: [Lens] = []
+    @Published private(set) var noiseReduction: Bool
 
     @Published private(set) var mode = CameraMode.video
     @Published private(set) var photoSize: PhotoSize
@@ -84,6 +85,11 @@ final class CameraEngine: NSObject, ObservableObject {
     private var rawWanted = false                          // sessionQueue
     private var rawSize = (width: 3840, height: 2160)      // dataQueue
     private var rawEmpty = 0                               // dataQueue
+    private var reducer: NoiseReducer?                     // dataQueue
+    private var reduceNoise = true                         // dataQueue
+    private var backLens = Lens.wide                       // main
+    private var setupCount = 0                             // main
+    private var lastGood: Setup?                           // main
     private var fullPhotoSize = CMVideoDimensions(width: 4032, height: 3024)      // main
     private var normalPhotoSize = CMVideoDimensions(width: 4032, height: 3024)    // main
     private var photoFormat: OSType = 0                    // main, 0 = ProRAW not available
@@ -91,7 +97,11 @@ final class CameraEngine: NSObject, ObservableObject {
     private let stillLock = NSLock()
     private var countdownTimer: Timer?
     private var rawRunning = false                         // sessionQueue
-    private var rawInFlight = 0                            // sessionQueue
+    private var rawIDs: Set<Int64> = []                    // sessionQueue
+    private var rawStep = 0                                // sessionQueue, see configureRaw
+    private var rawGood = 0                                // sessionQueue
+    private var rawLastGood = Date()                       // sessionQueue
+    private var rawError = "no picture from the camera"    // sessionQueue
     private var rawTarget = 2                              // sessionQueue
     private var rawFailures = 0                            // sessionQueue
     private var rawCount = 0                               // dataQueue
@@ -107,10 +117,23 @@ final class CameraEngine: NSObject, ObservableObject {
     private var look = LookState()
     private var aids = PreviewAids()
     private var clipLevel: Float = 0.80
+    private var rawFeed = false       // the picture comes from RAW captures
+    private var rawArrived = false
+
+    /// What the user picked, to go back to when something else does not work.
+    private struct Setup: Equatable {
+        var lens: Lens
+        var captureMode: CaptureMode
+        var resolution: Resolution
+        var fps: Int
+    }
 
     override init() {
         let defaults = UserDefaults.standard
-        lens = Lens(rawValue: defaults.string(forKey: "lens") ?? "") ?? .wide
+        // The app always opens on a back camera.
+        let savedLens = Lens(rawValue: defaults.string(forKey: "backLens") ?? "") ?? .wide
+        lens = savedLens == .front ? .wide : savedLens
+        noiseReduction = defaults.object(forKey: "noiseReduction") as? Bool ?? true
         resolution = Resolution(rawValue: defaults.string(forKey: "resolution") ?? "") ?? .uhd
         let savedFPS = defaults.integer(forKey: "fps")
         fps = frameRates.contains(savedFPS) ? savedFPS : 25
@@ -133,13 +156,19 @@ final class CameraEngine: NSObject, ObservableObject {
         }
         super.init()
         message = setupError
+        backLens = lens
+        reduceNoise = noiseReduction
+        rawStep = min(max(defaults.integer(forKey: "rawStep"), 0), CameraEngine.lastRawStep)
         if let id = defaults.string(forKey: "look") {
             selectedLook = luts.look(id: id)
         } else {
             selectedLook = luts.defaultLook
         }
         updateLook()
-        if let processor { developer = RawDeveloper(processor: processor) }
+        if let processor {
+            developer = RawDeveloper(processor: processor)
+            reducer = try? NoiseReducer(processor: processor)
+        }
 
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(sessionInterrupted),
@@ -177,7 +206,8 @@ final class CameraEngine: NSObject, ObservableObject {
             if videoInput != nil {
                 if !session.isRunning { session.startRunning() }
                 if rawWanted {
-                    rawInFlight = 0
+                    rawIDs = []
+                    rawLastGood = Date()
                     sessionQueue.asyncAfter(deadline: .now() + 0.4) { self.startRaw() }
                 }
             } else {
@@ -290,15 +320,35 @@ final class CameraEngine: NSObject, ObservableObject {
             return !usesRaw && device.formats.contains { $0.secondaryNativeResolutionZoomFactors.contains(2) }
         }
         if !lenses.contains(lens) { lens = lenses.contains(.wide) ? .wide : (lenses.first ?? .wide) }
+        if !lenses.contains(backLens) { backLens = .wide }
     }
 
     // MARK: Lens, resolution and frame rate
 
     func setLens(_ value: Lens) {
-        guard !isRecording, value != lens else { return }
+        guard !isRecording, !isSaving, value != lens else { return }
         lens = value
-        UserDefaults.standard.set(value.rawValue, forKey: "lens")
+        if value != .front {
+            backLens = value
+            UserDefaults.standard.set(value.rawValue, forKey: "backLens")
+        }
         applyFormat()
+    }
+
+    var backLenses: [Lens] { lenses.filter { $0 != .front } }
+
+    /// Front camera <-> the back lens used last.
+    func flipCamera() {
+        setLens(lens == .front ? backLens : .front)
+    }
+
+    func setNoiseReduction(_ value: Bool) {
+        noiseReduction = value
+        UserDefaults.standard.set(value, forKey: "noiseReduction")
+        dataQueue.async { [self] in
+            reduceNoise = value
+            reducer?.reset()
+        }
     }
 
     func setResolution(_ value: Resolution) {
@@ -340,25 +390,59 @@ final class CameraEngine: NSObject, ObservableObject {
         let mode = self.mode, raw = usesRaw
         let lens = self.lens, resolution = cameraResolution, fps = cameraRate
         let stabilization = self.stabilization
+        setupCount += 1
+        let count = setupCount
         isReady = false
         sessionQueue.async { [self] in
             do {
                 rawRunning = false
                 rawWanted = raw
+                rawIDs = []
+                setRawFeed(raw)
                 let device = raw
                     ? try configureRaw(lens: lens, resolution: resolution, fps: fps)
                     : mode == .photo ? try configurePhoto(lens: lens)
                     : try configure(lens: lens, resolution: resolution, fps: fps, stabilization: stabilization)
                 if !session.isRunning { session.startRunning() }
-                DispatchQueue.main.async { self.didConfigure(device, lens: lens) }
-                if raw { sessionQueue.asyncAfter(deadline: .now() + 0.4) { self.startRaw() } }
+                rawLastGood = Date()
+                DispatchQueue.main.async {
+                    guard count == self.setupCount else { return }     // the user already picked something else
+                    self.didConfigure(device, lens: lens)
+                }
+                if raw { sessionQueue.asyncAfter(deadline: .now() + 0.6) { self.startRaw() } }
             } catch CameraError.noRaw(let name) {
                 DispatchQueue.main.async { self.leaveRaw(CameraError.noRaw(name).localizedDescription) }
             } catch {
                 let text = error.localizedDescription
-                DispatchQueue.main.async { self.message = text }
+                DispatchQueue.main.async {
+                    guard count == self.setupCount else { return }
+                    self.setupFailed(text)
+                }
             }
         }
+    }
+
+    /// Goes back to the last setup that worked, so the camera never stays stuck.
+    private func setupFailed(_ text: String) {
+        message = text
+        let good = lastGood ?? Setup(lens: .wide, captureMode: .standard, resolution: .uhd, fps: 30)
+        lastGood = nil
+        guard good != currentSetup else { return }
+        lens = good.lens
+        captureMode = good.captureMode
+        resolution = good.resolution
+        fps = good.fps
+        updateLenses()
+        applyFormat()
+    }
+
+    private var currentSetup: Setup { Setup(lens: lens, captureMode: captureMode, resolution: resolution, fps: fps) }
+
+    private func setRawFeed(_ value: Bool) {
+        lock.lock()
+        rawFeed = value
+        rawArrived = false
+        lock.unlock()
     }
 
     private func configure(lens: Lens, resolution: Resolution, fps: Int, stabilization: Bool) throws -> AVCaptureDevice {
@@ -414,25 +498,40 @@ final class CameraEngine: NSObject, ObservableObject {
 
     // MARK: RAW frames
 
+    /// RAW needs different settings on different phones, so there are three setups. Each is safer and slower:
+    /// 0 = fast captures at a fixed frame rate, 1 = normal captures, 2 = also a restart, one capture at a time.
+    /// The one that works is remembered.
+    private static let lastRawStep = 2
+
     private func configureRaw(lens: Lens, resolution: Resolution, fps: Int) throws -> AVCaptureDevice {
         guard let device = lens.device else { throw CameraError.noCamera }
+        if rawStep == 2, session.isRunning { session.stopRunning() }
         do {
             session.beginConfiguration()
             defer { session.commitConfiguration() }
             try useInput(device)
-            session.removeOutput(videoOutput)
+            // The normal video stays connected: it fills the preview until the first RAW frame arrives.
+            if !session.outputs.contains(videoOutput), session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
             guard session.canSetSessionPreset(.photo) else { throw CameraError.noRaw(lens.rawValue) }
             session.sessionPreset = .photo
             if photoOutput.isAppleProRAWEnabled { photoOutput.isAppleProRAWEnabled = false }
-            photoOutput.maxPhotoQualityPrioritization = .speed
+            photoOutput.maxPhotoQualityPrioritization = .balanced
         }
+        try? setPixels(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, lens: lens)
+        if let connection = videoOutput.connection(with: .video), connection.isVideoStabilizationSupported {
+            connection.preferredVideoStabilizationMode = .off
+        }
+        // Sensor data comes in 12 MP only, also on the 48 MP camera.
+        let sizes = device.activeFormat.supportedMaxPhotoDimensions.sorted { $0.width < $1.width }
+        if let size = sizes.last(where: { $0.width <= 4100 }) ?? sizes.first { photoOutput.maxPhotoDimensions = size }
+        setFastCapture(rawStep == 0, zeroLag: rawStep < 2)
+
         let full = resolution == .openGate
         dataQueue.async { [self] in
             // 1080p is scaled down from the 4K cut, which also makes it cleaner.
             rawSize = full ? (4032, 3024) : (3840, 2160)
             rawEmpty = 0
         }
-        if photoOutput.isResponsiveCaptureSupported { photoOutput.isResponsiveCaptureEnabled = true }
         guard let format = photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
             AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
         }) else { throw CameraError.noRaw(lens.rawValue) }
@@ -441,7 +540,9 @@ final class CameraEngine: NSObject, ObservableObject {
         try device.lockForConfiguration()
         setZoom(device, lens: lens)
         let rate = Double(fps)
-        if device.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= rate && rate <= $0.maxFrameRate + 0.01 }) {
+        if rawStep == 0, device.activeFormat.videoSupportedFrameRateRanges.contains(where: {
+            $0.minFrameRate <= rate && rate <= $0.maxFrameRate + 0.01
+        }) {
             // Also stops auto exposure from choosing a shutter slower than one frame.
             device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
             device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
@@ -450,19 +551,31 @@ final class CameraEngine: NSObject, ObservableObject {
         return device
     }
 
+    private func setFastCapture(_ fast: Bool, zeroLag: Bool) {
+        if !fast, photoOutput.isResponsiveCaptureSupported, photoOutput.isResponsiveCaptureEnabled {
+            photoOutput.isResponsiveCaptureEnabled = false
+        }
+        if photoOutput.isZeroShutterLagSupported { photoOutput.isZeroShutterLagEnabled = zeroLag }
+        if fast, photoOutput.isResponsiveCaptureSupported { photoOutput.isResponsiveCaptureEnabled = true }
+    }
+
     private func startRaw() {
         guard rawWanted, rawFormat != 0, videoInput != nil, !rawRunning else { return }
         rawRunning = true
         rawFailures = 0
+        rawGood = 0
         requestRaw()
     }
 
     /// Keeps a few RAW captures running all the time. Runs on sessionQueue.
     private func requestRaw() {
-        while rawRunning, rawInFlight < rawTarget {
+        // One at a time until the camera has shown that it works.
+        let target = rawGood < 3 || rawStep == 2 ? 1 : rawStep == 0 ? rawTarget : min(rawTarget, 4)
+        while rawRunning, rawIDs.count < target {
             guard session.isRunning, photoOutput.connection(with: .video)?.isActive == true,
                   photoOutput.availableRawPhotoPixelFormatTypes.contains(rawFormat) else {
-                rawRunning = false
+                rawError = "the camera is busy"
+                rawRunning = false      // checkRaw starts it again
                 return
             }
             let settings = AVCapturePhotoSettings(rawPixelFormatType: rawFormat)
@@ -471,9 +584,62 @@ final class CameraEngine: NSObject, ObservableObject {
             if #available(iOS 18.0, *), photoOutput.isShutterSoundSuppressionSupported {
                 settings.isShutterSoundSuppressionEnabled = true
             }
-            rawInFlight += 1
+            rawIDs.insert(settings.uniqueID)
             photoOutput.capturePhoto(with: settings, delegate: self)
         }
+    }
+
+    private func rawEnded(_ id: Int64, error: Error?) {
+        guard rawIDs.remove(id) != nil, rawRunning else { return }      // from before a change
+        guard let error else {
+            rawFailures = 0
+            rawGood += 1
+            rawLastGood = Date()
+            if rawGood == 30 { UserDefaults.standard.set(rawStep, forKey: "rawStep") }
+            requestRaw()
+            return
+        }
+        rawError = CameraEngine.describe(error)
+        rawFailures += 1
+        if rawFailures >= (rawGood == 0 ? 4 : 12) { return nextRawStep() }
+        // The camera often needs a moment after a change.
+        sessionQueue.asyncAfter(deadline: .now() + 0.3) { self.requestRaw() }
+    }
+
+    /// Tries the next safer setup, or gives up with the real reason.
+    private func nextRawStep() {
+        rawRunning = false
+        rawWanted = false
+        if rawStep < CameraEngine.lastRawStep {
+            rawStep += 1
+            DispatchQueue.main.async {
+                guard self.usesRaw else { return }
+                self.stopRecording()
+                self.applyFormat()
+            }
+        } else {
+            rawStep = 0
+            UserDefaults.standard.removeObject(forKey: "rawStep")
+            let text = "RAW did not work on this camera: \(rawError). Switched to Standard."
+            DispatchQueue.main.async { self.leaveRaw(text) }
+        }
+    }
+
+    /// Runs every second in RAW mode. Restarts captures that stopped without an error.
+    private func checkRaw() {
+        guard rawWanted, session.isRunning, !session.isInterrupted else {
+            rawLastGood = Date()
+            return
+        }
+        if Date().timeIntervalSince(rawLastGood) > 5 { return nextRawStep() }
+        if !rawRunning { startRaw() }
+    }
+
+    private static func describe(_ error: Error) -> String {
+        let error = error as NSError
+        var codes = "\(error.code)"
+        if let inner = error.userInfo[NSUnderlyingErrorKey] as? NSError { codes += " / \(inner.code)" }
+        return "\(error.localizedDescription) (\(codes))"
     }
 
     private func setRawTarget(_ count: Int) {
@@ -487,6 +653,7 @@ final class CameraEngine: NSObject, ObservableObject {
         guard captureMode == .raw else { return }
         stopRecording()
         captureMode = .standard
+        UserDefaults.standard.set(CaptureMode.standard.rawValue, forKey: "captureMode")
         message = text
         updateLenses()
         applyFormat()
@@ -547,6 +714,7 @@ final class CameraEngine: NSObject, ObservableObject {
             session.sessionPreset = .photo
             photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
             photoOutput.maxPhotoQualityPrioritization = .quality
+            setFastCapture(false, zeroLag: true)
         }
         try setPixels(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, lens: lens)
         try device.lockForConfiguration()
@@ -583,6 +751,8 @@ final class CameraEngine: NSObject, ObservableObject {
         clipLevel = 0.80
         frame = nil
         lock.unlock()
+        lastGood = currentSetup
+        dataQueue.async { self.reducer?.reset() }
         // A new lens starts in auto.
         updateAids()
         allAuto()
@@ -801,7 +971,7 @@ final class CameraEngine: NSObject, ObservableObject {
     private func sampleScene(_ completion: @escaping (ThumbnailScene) -> Void) {
         guard let current = latestFrame() else { return }
         switch current.source {
-        case .video(let buffer):
+        case .video(let buffer, _):
             DispatchQueue.global(qos: .utility).async {
                 if let scene = ThumbnailScene(frame: buffer, mirror: current.aids.mirror) { completion(scene) }
             }
@@ -1076,6 +1246,7 @@ final class CameraEngine: NSObject, ObservableObject {
             }
         }
         statusTicks += 1
+        if statusTicks % 4 == 0, usesRaw, isReady { sessionQueue.async { self.checkRaw() } }
         if statusTicks % 20 == 1 { updateStorage() }   // every 5 seconds
 
         let state = ProcessInfo.processInfo.thermalState
@@ -1145,7 +1316,8 @@ final class CameraEngine: NSObject, ObservableObject {
         DispatchQueue.main.async { self.stopRecording() }
         sessionQueue.async { [self] in
             rawRunning = false
-            rawInFlight = 0
+            rawIDs = []
+            rawLastGood = Date()
             if didSetUp, !session.isRunning { session.startRunning() }
             if rawWanted { startRaw() }
         }
@@ -1159,15 +1331,21 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
                        from connection: AVCaptureConnection) {
         if output === videoOutput {
             guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+            lock.lock()
+            let raw = rawFeed, covered = rawArrived
+            lock.unlock()
+            if raw, covered { return }
             let source: FrameSource
             switch CVPixelBufferGetPixelFormatType(buffer) {
-            case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: source = .video(buffer)
+            case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+                source = .video(buffer, reduceNoise ? reducer?.clean(buffer) : nil)
             case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: source = .normal(buffer)
             default: return
             }
             lock.lock()
             frame = source
             lock.unlock()
+            if raw { return }
             recorder?.append(source, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
         } else {
             recorder?.appendAudio(sampleBuffer)
@@ -1187,6 +1365,10 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
         let time = photo.timestamp
         let metadata = photo.metadata
         dataQueue.async { [self] in
+            lock.lock()
+            let wanted = rawFeed
+            lock.unlock()
+            guard wanted else { return }
             guard let developed = developer?.develop(raw, metadata: metadata, size: rawSize) else {
                 rawEmpty += 1
                 if rawEmpty == 10 {
@@ -1195,12 +1377,14 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
                 return
             }
             rawEmpty = 0
+            let picture = (reduceNoise ? reducer?.clean(developed.texture) : nil) ?? developed.texture
             lock.lock()
-            frame = .log(developed.texture)
+            frame = .log(picture)
+            rawArrived = true
             clipLevel = developed.clip
             if aids.zebra > 0 { aids.zebra = developed.clip }
             lock.unlock()
-            recorder?.append(.log(developed.texture), at: time)
+            recorder?.append(.log(picture), at: time)
 
             rawCount += 1
             let elapsed = Date().timeIntervalSince(rawCountStart)
@@ -1223,15 +1407,6 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
             stillLock.unlock()
             return
         }
-        sessionQueue.async { [self] in
-            rawInFlight = max(0, rawInFlight - 1)
-            rawFailures = error == nil ? 0 : rawFailures + 1
-            if rawFailures >= 10 {
-                rawRunning = false
-                DispatchQueue.main.async { self.leaveRaw("RAW capture kept failing. Switched to Standard.") }
-                return
-            }
-            requestRaw()
-        }
+        sessionQueue.async { self.rawEnded(id, error: error) }
     }
 }

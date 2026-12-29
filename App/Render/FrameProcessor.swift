@@ -16,7 +16,7 @@ struct FrameUniforms {
 
 /// A picture on its way through the app.
 enum FrameSource {
-    case video(CVPixelBuffer)   // 10-bit HLG from the camera
+    case video(CVPixelBuffer, CleanPlanes?)   // 10-bit HLG from the camera, and the same without noise
     case log(MTLTexture)        // developed RAW, already in log
     case normal(CVPixelBuffer)  // 8-bit picture: photo and slow motion
 }
@@ -51,6 +51,7 @@ enum ProcessorError: LocalizedError {
 final class FrameProcessor {
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
+    private let library: MTLLibrary
 
     private let recordPipeline: MTLComputePipelineState
     private let recordLogPipeline: MTLComputePipelineState
@@ -78,6 +79,7 @@ final class FrameProcessor {
         }
         let source = try String(contentsOf: url, encoding: .utf8)
         let library = try device.makeLibrary(source: source, options: nil)
+        self.library = library
         func compute(_ name: String) throws -> MTLComputePipelineState {
             guard let function = library.makeFunction(name: name) else { throw ProcessorError.missingShaders }
             return try device.makeComputePipelineState(function: function)
@@ -117,6 +119,15 @@ final class FrameProcessor {
         previewCache = c1
         inputCache = c2
         outputCache = c3
+    }
+
+    func computePipeline(_ name: String) throws -> MTLComputePipelineState {
+        guard let function = library.makeFunction(name: name) else { throw ProcessorError.missingShaders }
+        return try device.makeComputePipelineState(function: function)
+    }
+
+    func inputPlane(_ index: Int, of buffer: CVPixelBuffer) -> CVMetalTexture? {
+        plane(index, of: buffer, cache: inputCache)
     }
 
     private static func makeCache(_ device: MTLDevice, writable: Bool) -> CVMetalTextureCache? {
@@ -159,7 +170,7 @@ final class FrameProcessor {
         return CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4)
     }
 
-    private func dispatch(_ encoder: MTLComputeCommandEncoder, _ pipeline: MTLComputePipelineState, width: Int, height: Int) {
+    func dispatch(_ encoder: MTLComputeCommandEncoder, _ pipeline: MTLComputePipelineState, width: Int, height: Int) {
         let w = pipeline.threadExecutionWidth
         let h = max(1, pipeline.maxTotalThreadsPerThreadgroup / w)
         encoder.dispatchThreads(MTLSize(width: width, height: height, depth: 1),
@@ -181,7 +192,11 @@ final class FrameProcessor {
         var inputs: [CVMetalTexture] = []
         let pipeline: MTLComputePipelineState
         switch input {
-        case .video(let buffer):
+        case .video(_, let clean?):
+            pipeline = recordPipeline
+            encoder.setTexture(clean.y, index: 0)
+            encoder.setTexture(clean.c, index: 1)
+        case .video(let buffer, nil):
             pipeline = recordPipeline
             for index in 0..<2 {
                 guard let texture = plane(index, of: buffer, cache: inputCache) else { continue }
@@ -284,7 +299,11 @@ final class FrameProcessor {
         var u = uniforms(for: look, aids: aids)
         var inputs: [CVMetalTexture] = []
         switch input {
-        case .video(let buffer):
+        case .video(_, let clean?):
+            encoder.setRenderPipelineState(previewPipeline)
+            encoder.setFragmentTexture(clean.y, index: 0)
+            encoder.setFragmentTexture(clean.c, index: 1)
+        case .video(let buffer, nil):
             encoder.setRenderPipelineState(previewPipeline)
             for index in 0..<2 {
                 guard let texture = plane(index, of: buffer, cache: previewCache) else { continue }

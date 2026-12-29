@@ -240,7 +240,7 @@ struct CameraScreen: View {
             }
 
             HStack(spacing: 10) {
-                ForEach(engine.lenses) { lens in
+                ForEach(engine.backLenses) { lens in
                     Button(lens.rawValue) { engine.setLens(lens) }
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(engine.lens == lens ? Color.black : Color.white)
@@ -265,8 +265,16 @@ struct CameraScreen: View {
                 case .slowMotion, .timeLapse:
                     EmptyView()
                 }
+                Button { engine.flipCamera() } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(engine.lens == .front ? Color.black : Color.white)
+                        .frame(width: 48, height: 48)
+                        .background(engine.lens == .front ? Color.yellow : Color.white.opacity(0.22), in: Circle())
+                }
+                .accessibilityLabel("Flip camera")
             }
-            .disabled(engine.isRecording || !engine.isReady)
+            .disabled(engine.isRecording || engine.isSaving)
 
             if !engine.isRecording {
                 HStack(spacing: 20) {

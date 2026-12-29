@@ -72,6 +72,9 @@ extension SettingsSheet {
                 ForEach(engine.availableFrameRates, id: \.self) { Text("\($0) fps").tag($0) }
             }
             stabilizationToggle.disabled(engine.captureMode == .raw)
+            noiseToggle
+        } footer: {
+            Text("Noise reduction cleans grain in low light. Turn it off for the untouched picture.")
         }
     }
 
@@ -92,7 +95,12 @@ extension SettingsSheet {
                 ForEach(timeLapseIntervals, id: \.self) { Text("\($0.formatted()) s").tag($0) }
             }
             resolutionPicker
+            noiseToggle
         }
+    }
+
+    private var noiseToggle: some View {
+        Toggle("Noise reduction", isOn: Binding(get: { engine.noiseReduction }, set: { engine.setNoiseReduction($0) }))
     }
 
     private var resolutionPicker: some View {
