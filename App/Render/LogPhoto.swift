@@ -12,6 +12,7 @@ enum LogPhoto {
             guard let filter = CIRAWFilter(imageData: dng, identifierHint: "com.adobe.raw-image") else { return nil }
             // Everything that makes a finished picture is turned off, only scene light is left.
             filter.boostAmount = 0
+            filter.shadowBias = 0
             filter.isGamutMappingEnabled = false
             filter.extendedDynamicRangeAmount = 2
             if filter.isLocalToneMapSupported { filter.localToneMapAmount = 0 }

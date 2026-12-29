@@ -50,7 +50,7 @@ final class VideoRecorder {
     /// Where frames got lost, for the report.
     private(set) var lost: [String: Int] = [:]
 
-    private func lose(_ count: Int = 1, _ place: String) {
+    private func lose(_ place: String, _ count: Int = 1) {
         droppedFrames += count
         lost[place, default: 0] += count
     }
@@ -202,7 +202,7 @@ final class VideoRecorder {
     /// Fills short gaps by repeating the last picture, so the clip keeps a constant frame rate.
     private func writeEven(_ output: CVPixelBuffer, slot: Int, start: CMTime) {
         if let previous = lastOutput, lastSlot >= 0, slot > lastSlot + 1 {
-            lose(slot - lastSlot - 1, "raw")
+            lose("raw", slot - lastSlot - 1)
             for missing in (lastSlot + 1)..<slot where slot - missing <= settings.fps {
                 write(previous, at: gridTime(missing, from: start))
             }
