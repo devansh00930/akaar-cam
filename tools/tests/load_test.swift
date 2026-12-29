@@ -40,13 +40,18 @@ func luma(_ b: CVPixelBuffer) -> [Float] {
     CVPixelBufferLockBaseAddress(b, .readOnly)
     defer { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
     let base = CVPixelBufferGetBaseAddressOfPlane(b, 0)!, row = CVPixelBufferGetBytesPerRowOfPlane(b, 0)
-    return (0..<400).map { i in
-        Float((base + (900 + i / 20) * row).assumingMemoryBound(to: UInt16.self)[3300 + i % 20] >> 6)
+    var values: [Float] = []
+    for i in 0..<400 {
+        let line = (base + (900 + i / 20) * row).assumingMemoryBound(to: UInt16.self)
+        values.append(Float(line[3300 + i % 20] >> 6))
     }
+    return values
 }
 func spread(_ v: [Float]) -> Float {
-    let m = v.reduce(0, +) / Float(v.count)
-    return (v.map { ($0 - m) * ($0 - m) }.reduce(0, +) / Float(v.count)).squareRoot()
+    let m: Float = v.reduce(0, +) / Float(v.count)
+    var sum: Float = 0
+    for x in v { sum += (x - m) * (x - m) }
+    return (sum / Float(v.count)).squareRoot()
 }
 
 let frames = (0..<6).map { camera(UInt64($0 + 3)) }
@@ -74,7 +79,7 @@ for (name, calm, blur) in [("plain", false, false), ("noise reduction", true, fa
         if i % 3 == 2 { done.wait() }
     }
     done.wait()
-    let each = Date().timeIntervalSince(began) / 48 * 1000
+    let each: Double = Date().timeIntervalSince(began) / 48 * 1000
     let v = luma(last!)
     print(name, String(format: "| %.1f ms per frame | level %.0f | grain %.2f", each, v.reduce(0, +) / 400, spread(v)),
           "| frames with blur", found, "| most jobs waiting", peak, "| left", processor.unfinished)
