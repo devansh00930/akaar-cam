@@ -26,7 +26,7 @@ jobs:
           swiftc -O build/logtest/main.swift App/Render/LogPhoto.swift App/Render/PhotoGrader.swift App/LUT/Thumbnails.swift -o build/test/log
           ./build/test/log || true
           mkdir -p build/loadtest; cp tools/tests/load_test.swift build/loadtest/main.swift; cp App/Resources/Shaders.txt build/loadtest/
-          swiftc -O build/loadtest/main.swift App/Render/FrameProcessor.swift App/Render/NoiseReducer.swift App/Render/BackdropMaker.swift App/Render/PersonMask.swift -o build/loadtest/load
+          swiftc -O build/loadtest/main.swift App/Render/FrameProcessor.swift App/Render/NoiseReducer.swift App/Render/BackdropMaker.swift App/Render/PersonMask.swift App/Render/RawDeveloper.swift App/Render/ColorMath.swift -o build/loadtest/load
           ./build/loadtest/load || true
           for n in blur vignette edits load; do [ -f build/test/person_$n.jpg ] && { echo "SHOT p_$n BEGIN"; base64 -i build/test/person_$n.jpg | fold -w 200 | sed 's/^/IMG:/'; echo "SHOT p_$n END"; }; done; true
       - name: Build for the simulator
