@@ -1,0 +1,88 @@
+// Runs 4K frames through noise reduction, background blur and recording, like the app does, and times the GPU.
+import CoreImage
+import CoreVideo
+import Foundation
+import Metal
+
+let processor = try FrameProcessor()
+let reducer = try NoiseReducer(processor: processor)
+let backdrops = try BackdropMaker(processor: processor)
+let context = CIContext()
+let photo = CIImage(contentsOf: URL(fileURLWithPath: "tools/tests/person.jpg"))!.oriented(.left)
+let place = photo.transformed(by: CGAffineTransform(translationX: -photo.extent.minX, y: -photo.extent.minY))
+    .transformed(by: CGAffineTransform(scaleX: 3840 / photo.extent.width, y: 3840 / photo.extent.width))
+
+func buffer() -> CVPixelBuffer {
+    var made: CVPixelBuffer?
+    CVPixelBufferCreate(nil, 3840, 2160, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                        [kCVPixelBufferIOSurfacePropertiesKey: [String: Any](), kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &made)
+    return made!
+}
+/// Same picture every time, new noise every time.
+func camera(_ seed: UInt64) -> CVPixelBuffer {
+    let b = buffer()
+    context.render(place, to: b, bounds: CGRect(x: 0, y: 300, width: 3840, height: 2160), colorSpace: CGColorSpace(name: CGColorSpace.itur_709))
+    CVPixelBufferLockBaseAddress(b, [])
+    let base = CVPixelBufferGetBaseAddressOfPlane(b, 0)!, row = CVPixelBufferGetBytesPerRowOfPlane(b, 0)
+    var state = seed &* 6364136223846793005 &+ 1
+    for y in 0..<2160 {
+        let line = (base + y * row).assumingMemoryBound(to: UInt16.self)
+        for x in 0..<3840 {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            let noise = Int(truncatingIfNeeded: state >> 58) - 32                      // about +-32 codes of 1023
+            line[x] = UInt16(min(max(Int(line[x] >> 6) + noise / 2, 64), 940) << 6)
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(b, [])
+    return b
+}
+func luma(_ b: CVPixelBuffer) -> [Float] {
+    CVPixelBufferLockBaseAddress(b, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
+    let base = CVPixelBufferGetBaseAddressOfPlane(b, 0)!, row = CVPixelBufferGetBytesPerRowOfPlane(b, 0)
+    return (0..<400).map { i in
+        Float((base + (900 + i / 20) * row).assumingMemoryBound(to: UInt16.self)[3300 + i % 20] >> 6)
+    }
+}
+func spread(_ v: [Float]) -> Float {
+    let m = v.reduce(0, +) / Float(v.count)
+    return (v.map { ($0 - m) * ($0 - m) }.reduce(0, +) / Float(v.count)).squareRoot()
+}
+
+let frames = (0..<6).map { camera(UInt64($0 + 3)) }
+var bad = false
+for (name, calm, blur) in [("plain", false, false), ("noise reduction", true, false), ("noise reduction + blur", true, true)] {
+    reducer.reset(); backdrops.reset()
+    let done = DispatchGroup()
+    var look = LookState()
+    look.blur = blur ? 0.6 : 0
+    var last: CVPixelBuffer?, found = 0, peak = 0
+    let began = Date()
+    for i in 0..<48 {
+        let input = frames[i % 6]
+        let clean = calm ? reducer.clean(input) : nil
+        let backdrop = blur ? backdrops.make(from: input, clean: clean, eightBit: false, amount: 0.6, angle: 90) : nil
+        if backdrop != nil { found += 1 }
+        let output = buffer()
+        done.enter()
+        processor.record(input: .video(input, clean), backdrop: backdrop, output: output, look: look) { ok in
+            if !ok { bad = true }
+            done.leave()
+        }
+        peak = max(peak, processor.unfinished)
+        last = output
+        if i % 3 == 2 { done.wait() }
+    }
+    done.wait()
+    let each = Date().timeIntervalSince(began) / 48 * 1000
+    let v = luma(last!)
+    print(name, String(format: "| %.1f ms per frame | level %.0f | grain %.2f", each, v.reduce(0, +) / 400, spread(v)),
+          "| frames with blur", found, "| most jobs waiting", peak, "| left", processor.unfinished)
+    if name == "noise reduction + blur", let image = CIContext().jpegRepresentation(
+        of: CIImage(cvPixelBuffer: last!).transformed(by: CGAffineTransform(scaleX: 0.2, y: 0.2)),
+        colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [:]) {
+        try image.write(to: URL(fileURLWithPath: "build/test/person_load.jpg"))
+        if found == 0 { bad = true }
+    }
+}
+print(bad ? "LOAD TEST FAILED" : "LOAD TEST OK")
