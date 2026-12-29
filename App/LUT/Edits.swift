@@ -96,8 +96,6 @@ struct Edits: Equatable {
         let changesLight = gain != SIMD3(repeating: 1)
         let contrast = 1 + 0.5 * self[.contrast]
         let highlights = (self[.highlights] < 0 ? 0.11 : 0.16) * self[.highlights], shadows = 0.10 * self[.shadows]
-        let saturation = self[.saturation] < 0 ? 1 + self[.saturation] : 1 + 0.9 * self[.saturation]
-        let vibrance = 0.9 * self[.vibrance]
 
         return { color in
             var v = color
@@ -112,10 +110,29 @@ struct Edits: Equatable {
             y += highlights * Edits.smooth(0.50, 0.85, y)
             y += shadows * Edits.smooth(0.14, 0.32, y) * (1 - Edits.smooth(0.32, 0.54, y))
             v += SIMD3(repeating: y - before)
-            let spread = v.max() - v.min()
-            let color = max(saturation * (1 + vibrance * (1 - Edits.smooth(0.02, 0.28, spread))), 0)
-            v = SIMD3(repeating: y) + (v - SIMD3(repeating: y)) * color
             return SIMD3(min(max(v.x, 0), 1), min(max(v.y, 0), 1), min(max(v.z, 0), 1))
+        }
+    }
+
+    /// Saturation and vibrance, on the finished picture. Strong colours stop before they clip, so their hue stays.
+    func saturationChange() -> (SIMD3<Float>) -> SIMD3<Float> {
+        let weights = SIMD3<Float>(0.2126, 0.7152, 0.0722)
+        let saturation = self[.saturation] < 0 ? 1 + self[.saturation] : 1 + 0.8 * self[.saturation]
+        let vibrance = 0.8 * self[.vibrance]
+        if saturation == 1, vibrance == 0 { return { $0 } }
+        return { v in
+            let y = (v * weights).sum()
+            let color = v - SIMD3(repeating: y)
+            var amount = max(saturation * (1 + vibrance * (1 - Edits.smooth(0.08, 0.6, v.max() - v.min()))), 0)
+            if amount > 1 {
+                var room: Float = 100
+                for i in 0..<3 where abs(color[i]) > 0.0001 {
+                    room = min(room, (color[i] > 0 ? 1 - y : -y) / color[i])
+                }
+                if amount > room { amount = max(1, room + (amount - room) * 0.2) }
+            }
+            let result = SIMD3(repeating: y) + color * amount
+            return SIMD3(min(max(result.x, 0), 1), min(max(result.y, 0), 1), min(max(result.z, 0), 1))
         }
     }
 
@@ -138,9 +155,10 @@ struct Edits: Equatable {
             let graded = look.apply(to: points)
             for i in points.indices { points[i] += (graded[i] - points[i]) * strength }
         }
+        let finish = saturationChange()
         var rgb: [Float] = []
         rgb.reserveCapacity(points.count * 3)
-        for point in points {
+        for point in points.map(finish) {
             rgb.append(point.x)
             rgb.append(point.y)
             rgb.append(point.z)

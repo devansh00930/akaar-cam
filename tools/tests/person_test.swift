@@ -77,6 +77,16 @@ for (name, table, effects) in jobs {
                                                  colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [:]) else {
         print("error: \(name) failed"); bad = true; continue
     }
+    // The outermost pixels must look like the original, without dark or coloured lines.
+    func column(_ image: CIImage, _ x: CGFloat) -> [Int] {
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let strip = image.cropped(to: CGRect(x: image.extent.minX + x, y: image.extent.minY + 700, width: 1, height: 200))
+        context.render(strip.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: strip.extent)]),
+                       toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8,
+                       colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+        return pixel.map(Int.init)
+    }
+    print(name, "| size", image.extent.width, image.extent.height, "| left edge before", column(photo, 0), "after", column(image, 0), column(image, 4))
     try small.write(to: folder.appendingPathComponent("person_\(name).jpg"))
 }
 print(bad ? "PERSON TEST FAILED" : "PERSON TEST OK")

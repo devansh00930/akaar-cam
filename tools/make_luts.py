@@ -71,7 +71,7 @@ def render(p, logrgb):
     # gentle gamut compression so strong colours do not clip to flat patches
     ach = np.maximum(x.max(-1, keepdims=True), 1e-6)
     d = (ach - x) / ach
-    t = 0.80
+    t = g("guard", 0.80)                                        # Natural keeps strong colours true
     dc = np.where(d > t, t + (d - t) / (1 + (np.maximum(d - t, 0) / (1.0 - t)) ** 1.2) ** (1 / 1.2), d)
     x = np.maximum(ach - dc * ach, 0)
     x = x * 2 ** g("exp", 0.0)
@@ -143,7 +143,7 @@ L = []
 def add(cat, name, **p): L.append((cat, name, p))
 
 c = "Clean"
-add(c, "Natural")
+add(c, "Natural", guard=.94)
 add(c, "Natural Bright", exp=.35, mid=.46)
 add(c, "Natural Punch", con=1.05, sat=1.12)
 add(c, "Natural Soft", con=.74, sat=.95, lift=.02)
