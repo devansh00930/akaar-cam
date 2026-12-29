@@ -14,9 +14,11 @@ struct Look: Identifiable, Hashable {
 /// Built-in looks plus the user's own .cube files.
 final class LUTStore: ObservableObject {
     static let importedCategory = "My LUTs"
+    static let favoritesCategory = "Favorites"
 
     @Published private(set) var looks: [Look] = []
     @Published private(set) var categories: [String] = []
+    @Published private(set) var favorites: [String] = UserDefaults.standard.stringArray(forKey: "favorites") ?? []
 
     private struct Pack: Decodable {
         struct Item: Decodable {
@@ -84,9 +86,32 @@ final class LUTStore: ObservableObject {
         if let index = looks.firstIndex(where: { $0.id == "clean.natural" }) {
             looks.insert(looks.remove(at: index), at: 0)
         }
-        var names: [String] = []
+        updateCategories()
+    }
+
+    private func updateCategories() {
+        var names: [String] = looks.contains { favorites.contains($0.id) } ? [LUTStore.favoritesCategory] : []
         for look in looks where !names.contains(look.category) { names.append(look.category) }
         categories = names
+    }
+
+    // MARK: Favorites
+
+    func looks(in category: String) -> [Look] {
+        guard category == LUTStore.favoritesCategory else { return looks.filter { $0.category == category } }
+        return favorites.compactMap { look(id: $0) }      // in the order they were added
+    }
+
+    func isFavorite(_ look: Look) -> Bool { favorites.contains(look.id) }
+
+    func toggleFavorite(_ look: Look) {
+        if let index = favorites.firstIndex(of: look.id) {
+            favorites.remove(at: index)
+        } else {
+            favorites.append(look.id)
+        }
+        UserDefaults.standard.set(favorites, forKey: "favorites")
+        updateCategories()
     }
 
     // MARK: Import

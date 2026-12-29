@@ -27,6 +27,12 @@ Free Apple ID par app 7 din chalti hai. Uske baad step 2 dobara karo.
 - **RAW mode:** camera se 14-bit sensor frames leta hai aur app unhe khud log mein develop karti hai. 30 fps tak. Phone zyada garam hoga, stabilization nahi hai.
 - **Flip camera:** gol camera button front aur back ke beech badalta hai. App hamesha back camera par khulti hai.
 - **Noise reduction:** Settings mein, pehle se on. Kam light ka grain kam karta hai. Slo-mo aur photo mein nahi lagta.
+- **Zoom:** preview par pinch karo. Lens button dobara dabane se zoom hat jata hai. RAW mein zoom nahi hai.
+- **AE/AF lock:** preview par der tak dabao, focus aur exposure lock. Ek tap se khul jata hai.
+- **Favorites:** chuni hui LUT ke dil par tap karo, Favorites sabse pehle dikhega.
+- **Last shot:** neeche left ka chhota photo dabao, clip ya photo app mein hi khulegi.
+- **Reels safe area** aur **Timer:** Settings mein.
+- **Sound:** 48 kHz, 24-bit, phone allow kare to stereo.
 - **Standard mode:** Apple ka 10-bit HDR (HLG) video log curve mein badalta hai. 60 fps tak, smooth.
 
 Editing: `Akaar_LUTs_cube` pack ki koi bhi .cube LUT clip par lagao

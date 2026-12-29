@@ -15,6 +15,12 @@ struct SettingsSheet: View {
                 }
                 if engine.mode != .photo {
                     Section {
+                        timerPicker
+                        Toggle("Reels safe area", isOn: $engine.showReelsGuide)
+                    } footer: {
+                        Text("Keep faces and text inside the dashed box. The guide is not recorded.")
+                    }
+                    Section {
                         Toggle("Lock exposure while recording", isOn: $engine.lockWhenRecording)
                         Toggle("Save LUT in video", isOn: $engine.saveLUTInVideo)
                     } footer: {
@@ -50,11 +56,15 @@ extension SettingsSheet {
                 Toggle("ProRAW", isOn: Binding(get: { engine.photoRaw }, set: { engine.setPhotoRaw($0) }))
             }
             if engine.hasFlash { Toggle("Flash", isOn: $engine.flashOn) }
-            Picker("Timer", selection: $engine.timerSeconds) {
-                ForEach(timerChoices, id: \.self) { Text($0 == 0 ? "Off" : "\($0) s").tag($0) }
-            }
+            timerPicker
         } footer: {
             Text("48 MP works on the 1x camera. ProRAW is saved without a LUT.")
+        }
+    }
+
+    private var timerPicker: some View {
+        Picker("Timer", selection: $engine.timerSeconds) {
+            ForEach(timerChoices, id: \.self) { Text($0 == 0 ? "Off" : "\($0) s").tag($0) }
         }
     }
 

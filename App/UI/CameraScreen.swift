@@ -26,6 +26,7 @@ struct CameraScreen: View {
     @State private var panel: Panel?
     @State private var showSettings = false
     @State private var focusPoint: CGPoint?
+    @State private var openShot: Shot?
 
     var body: some View {
         ZStack {
@@ -50,6 +51,11 @@ struct CameraScreen: View {
         .sheet(isPresented: $showSettings) {
             SettingsSheet(engine: engine)
         }
+        .fullScreenCover(item: $openShot, onDismiss: { engine.start() }) { shot in
+            // The camera rests while a clip plays, so the sound comes from the speaker.
+            ShotViewer(shot: shot) { engine.forgetLastShot() }
+                .onAppear { engine.stop() }
+        }
         .alert("Akaar Cam", isPresented: messageShown) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -67,7 +73,12 @@ struct CameraScreen: View {
         switch ProcessInfo.processInfo.environment["AKAAR_SCREEN"] {
         case "lut": panel = .lut
         case "exposure": panel = .exposure
-        case "photo": engine.setMode(.photo)
+        case "photo":
+            engine.setMode(.photo)
+            engine.fakeShot()
+        case "reels":
+            engine.showReelsGuide = true
+            engine.fakeShot()
         case "settings": showSettings = true
         default: break
         }
@@ -158,14 +169,14 @@ struct CameraScreen: View {
     private var preview: some View {
         GeometryReader { proxy in
             ZStack {
-                PreviewView(engine: engine)
-                    .onTapGesture(coordinateSpace: .local) { location in
-                        guard proxy.size.width > 0, proxy.size.height > 0 else { return }
-                        engine.focus(at: CGPoint(x: location.x / proxy.size.width,
-                                                 y: location.y / proxy.size.height))
-                        showFocus(at: location)
-                    }
+                PreviewView(engine: engine) { location, isLong in
+                    guard proxy.size.width > 0, proxy.size.height > 0 else { return }
+                    let point = CGPoint(x: location.x / proxy.size.width, y: location.y / proxy.size.height)
+                    if isLong { engine.lockFocus(at: point) } else { engine.focus(at: point) }
+                    showFocus(at: location)
+                }
                 if engine.showGrid { GridLines().allowsHitTesting(false) }
+                if engine.showReelsGuide, engine.mode != .photo { ReelsGuide().allowsHitTesting(false) }
                 if !engine.isReady {
                     ProgressView()
                 }
@@ -176,6 +187,17 @@ struct CameraScreen: View {
                 }
                 .padding(10)
                 .frame(maxHeight: .infinity, alignment: .top)
+                if engine.isLocked {
+                    Text("AE/AF LOCK")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.yellow, in: Capsule())
+                        .padding(.top, 14)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                        .allowsHitTesting(false)
+                }
                 if engine.countdown > 0 {
                     Text(String(engine.countdown))
                         .font(.system(size: 110, weight: .bold))
@@ -239,13 +261,15 @@ struct CameraScreen: View {
                 .frame(maxWidth: .infinity)
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                lastShotButton
+                Spacer(minLength: 0)
                 ForEach(engine.backLenses) { lens in
-                    Button(lens.rawValue) { engine.setLens(lens) }
+                    Button(lensText(lens)) { engine.setLens(lens) }
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(engine.lens == lens ? Color.black : Color.white)
-                        .padding(.horizontal, 12)
-                        .frame(height: 32)
+                        .padding(.horizontal, 10)
+                        .frame(height: 34)
                         .background(engine.lens == lens ? Color.yellow : Color.white.opacity(0.16), in: Capsule())
                 }
                 switch engine.mode {
@@ -255,16 +279,17 @@ struct CameraScreen: View {
                     }
                 case .photo:
                     if engine.canShoot48 {
-                        toggleChip("48 MP", isOn: engine.photoSize == .full) {
+                        toggleChip("48MP", isOn: engine.photoSize == .full) {
                             engine.setPhotoSize(engine.photoSize == .full ? .standard : .full)
                         }
                     }
                     if engine.canShootRaw {
-                        toggleChip("ProRAW", isOn: engine.photoRaw) { engine.setPhotoRaw(!engine.photoRaw) }
+                        toggleChip("RAW", isOn: engine.photoRaw) { engine.setPhotoRaw(!engine.photoRaw) }
                     }
                 case .slowMotion, .timeLapse:
                     EmptyView()
                 }
+                Spacer(minLength: 0)
                 Button { engine.flipCamera() } label: {
                     Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
                         .font(.system(size: 19, weight: .semibold))
@@ -274,6 +299,8 @@ struct CameraScreen: View {
                 }
                 .accessibilityLabel("Flip camera")
             }
+            .lineLimit(1)
+            .padding(.horizontal, 14)
             .disabled(engine.isRecording || engine.isSaving)
 
             if !engine.isRecording {
@@ -303,6 +330,33 @@ struct CameraScreen: View {
         .padding(.top, 14)
         .padding(.bottom, 6)
         .background(Color.black.opacity(0.62).ignoresSafeArea(edges: .bottom))
+    }
+
+    /// The chip of the lens in use shows the zoom after a pinch.
+    private func lensText(_ lens: Lens) -> String {
+        guard engine.lens == lens, engine.zoom > 1.04 else { return lens.rawValue }
+        return String(format: "%.1fx", Double(lens.magnification * engine.zoom))
+    }
+
+    @ViewBuilder private var lastShotButton: some View {
+        if let shot = engine.lastShot {
+            Button { openShot = shot } label: {
+                Group {
+                    if let image = shot.image {
+                        Image(decorative: image, scale: 1).resizable()
+                    } else {
+                        Image(systemName: shot.isVideo ? "play.fill" : "photo").foregroundStyle(.white)
+                    }
+                }
+                .frame(width: 46, height: 46)
+                .background(Color.white.opacity(0.16))
+                .clipShape(RoundedRectangle(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.7), lineWidth: 1))
+            }
+            .accessibilityLabel("Last shot")
+        } else {
+            Color.clear.frame(width: 46, height: 46)
+        }
     }
 
     private func toggleChip(_ name: String, isOn: Bool, action: @escaping () -> Void) -> some View {
@@ -408,6 +462,27 @@ struct GridLines: View {
             }
             .stroke(Color.white.opacity(0.35), lineWidth: 0.7)
         }
+    }
+}
+
+/// Instagram covers the area outside the dashed box with its own buttons and text.
+struct ReelsGuide: View {
+    var body: some View {
+        GeometryReader { proxy in
+            let size = proxy.size
+            let box = CGRect(x: size.width * 0.06, y: size.height * 0.14,
+                             width: size.width * 0.88, height: size.height * 0.51)
+            ZStack {
+                Path { path in
+                    path.addRect(CGRect(origin: .zero, size: size))
+                    path.addRect(box)
+                }
+                .fill(Color.black.opacity(0.28), style: FillStyle(eoFill: true))
+                Path { $0.addRect(box) }
+                    .stroke(Color.white.opacity(0.8), style: StrokeStyle(lineWidth: 1.2, dash: [7, 5]))
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 

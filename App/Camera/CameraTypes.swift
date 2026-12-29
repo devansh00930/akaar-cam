@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreGraphics
 import Foundation
 
 enum CameraError: LocalizedError {
@@ -26,6 +27,13 @@ enum CameraMode: String, CaseIterable, Identifiable {
     case photo = "PHOTO"
 
     var id: String { rawValue }
+}
+
+/// The newest clip or photo in Photos.
+struct Shot: Identifiable {
+    let id: String
+    let isVideo: Bool
+    let image: CGImage?
 }
 
 enum PhotoSize: String, CaseIterable, Identifiable {
@@ -63,6 +71,15 @@ enum Lens: String, CaseIterable, Identifiable {
     case front = "Front"
 
     var id: String { rawValue }
+
+    var magnification: CGFloat {
+        switch self {
+        case .ultraWide: return 0.5
+        case .wide, .front: return 1
+        case .wide2x: return 2
+        case .tele: return 3
+        }
+    }
 
     var position: AVCaptureDevice.Position { self == .front ? .front : .back }
 

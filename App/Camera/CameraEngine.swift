@@ -23,6 +23,9 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published private(set) var stabilization: Bool
     @Published private(set) var lenses: [Lens] = []
     @Published private(set) var noiseReduction: Bool
+    @Published private(set) var zoom: CGFloat = 1        // on top of the lens, 1 = none
+    @Published private(set) var isLocked = false         // focus and exposure held by a long press
+    @Published private(set) var lastShot: Shot?
 
     @Published private(set) var mode = CameraMode.video
     @Published private(set) var photoSize: PhotoSize
@@ -58,6 +61,9 @@ final class CameraEngine: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(lockWhenRecording, forKey: "lockWhenRecording") }
     }
     @Published var showGrid = false
+    @Published var showReelsGuide: Bool {
+        didSet { UserDefaults.standard.set(showReelsGuide, forKey: "showReelsGuide") }
+    }
     @Published var showZebra = false { didSet { updateAids() } }
     @Published var showPeaking = false { didSet { updateAids() } }
     @Published var showHistogram = false { didSet { if !showHistogram { histogram = [] } } }
@@ -89,6 +95,8 @@ final class CameraEngine: NSObject, ObservableObject {
     private var reduceNoise = true                         // dataQueue
     private var backLens = Lens.wide                       // main
     private var setupCount = 0                             // main
+    private var lockCount = 0                              // main
+    private var shotImage: CGImage?                        // main
     private var lastGood: Setup?                           // main
     private var fullPhotoSize = CMVideoDimensions(width: 4032, height: 3024)      // main
     private var normalPhotoSize = CMVideoDimensions(width: 4032, height: 3024)    // main
@@ -142,6 +150,7 @@ final class CameraEngine: NSObject, ObservableObject {
         lockWhenRecording = defaults.object(forKey: "lockWhenRecording") as? Bool ?? true
         photoSize = PhotoSize(rawValue: defaults.string(forKey: "photoSize") ?? "") ?? .standard
         photoRaw = defaults.bool(forKey: "photoRaw")
+        showReelsGuide = defaults.bool(forKey: "showReelsGuide")
         let savedSlow = defaults.integer(forKey: "slowRate")
         slowRate = slowMotionRates.contains(savedSlow) ? savedSlow : 120
         let savedInterval = defaults.double(forKey: "lapseInterval")
@@ -242,6 +251,9 @@ final class CameraEngine: NSObject, ObservableObject {
         if withAudio, let mic = AVCaptureDevice.default(for: .audio),
            let input = try? AVCaptureDeviceInput(device: mic), session.canAddInput(input) {
             session.addInput(input)
+            if #available(iOS 18.0, *), input.isMultichannelAudioModeSupported(.stereo) {
+                input.multichannelAudioMode = .stereo
+            }
             audioOutput.setSampleBufferDelegate(self, queue: dataQueue)
             if session.canAddOutput(audioOutput) { session.addOutput(audioOutput) }
         }
@@ -319,6 +331,12 @@ final class CameraEngine: NSObject, ObservableObject {
             // 2x uses zoom, which RAW does not allow.
             return !usesRaw && device.formats.contains { $0.secondaryNativeResolutionZoomFactors.contains(2) }
         }
+        #if targetEnvironment(simulator)
+        // No camera here: show every button, so the simulator check can see if they fit.
+        lenses = usesRaw ? Lens.allCases.filter { $0 != .wide2x } : Lens.allCases
+        canShoot48 = true
+        canShootRaw = true
+        #endif
         if !lenses.contains(lens) { lens = lenses.contains(.wide) ? .wide : (lenses.first ?? .wide) }
         if !lenses.contains(backLens) { backLens = .wide }
     }
@@ -326,7 +344,8 @@ final class CameraEngine: NSObject, ObservableObject {
     // MARK: Lens, resolution and frame rate
 
     func setLens(_ value: Lens) {
-        guard !isRecording, !isSaving, value != lens else { return }
+        guard !isRecording, !isSaving else { return }
+        guard value != lens else { return setZoomLevel(1) }      // a second tap undoes the pinch
         lens = value
         if value != .front {
             backLens = value
@@ -340,6 +359,19 @@ final class CameraEngine: NSObject, ObservableObject {
     /// Front camera <-> the back lens used last.
     func flipCamera() {
         setLens(lens == .front ? backLens : .front)
+    }
+
+    /// RAW comes straight from the sensor, so it has no zoom.
+    var canZoom: Bool { isReady && !usesRaw }
+
+    func setZoomLevel(_ value: CGFloat) {
+        guard canZoom else { return }
+        let level = min(max(value, 1), 5)
+        withDevice { device in
+            let factor = (lens == .wide2x ? 2 : 1) * level
+            device.videoZoomFactor = min(max(factor, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+        }
+        zoom = level
     }
 
     func setNoiseReduction(_ value: Bool) {
@@ -753,6 +785,7 @@ final class CameraEngine: NSObject, ObservableObject {
         lock.unlock()
         lastGood = currentSetup
         dataQueue.async { self.reducer?.reset() }
+        zoom = 1
         // A new lens starts in auto.
         updateAids()
         allAuto()
@@ -778,6 +811,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     func setExposureMode(_ value: ExposureMode) {
         exposureMode = value
+        releaseLock()
         switch value {
         case .auto:
             withDevice { device in
@@ -837,7 +871,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     private func unlockAfterTake() {
         withDevice { device in
-            if exposureMode == .auto, device.isExposureModeSupported(.continuousAutoExposure) {
+            if exposureMode == .auto, !isLocked, device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposureMode = .continuousAutoExposure
             }
             if autoWhiteBalance, device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
@@ -876,6 +910,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     func setAutoFocus(_ value: Bool) {
         autoFocus = value
+        releaseLock()
         if value {
             withDevice { device in
                 if device.isFocusPointOfInterestSupported {
@@ -901,6 +936,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     /// `point` is 0...1 in the portrait preview, from the top left.
     func focus(at point: CGPoint) {
+        releaseLock()
         let x = lens == .front ? 1 - point.x : point.x
         let sensorPoint = CGPoint(x: point.y, y: 1 - x)
         withDevice { device in
@@ -911,6 +947,35 @@ final class CameraEngine: NSObject, ObservableObject {
             if exposureMode == .auto, !(isRecording && lockWhenRecording), device.isExposurePointOfInterestSupported,
                device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposurePointOfInterest = sensorPoint
+                device.exposureMode = .continuousAutoExposure
+            }
+        }
+    }
+
+    /// Long press: finds focus and exposure for this point, then holds both until the next tap.
+    func lockFocus(at point: CGPoint) {
+        focus(at: point)
+        lockCount += 1
+        let count = lockCount
+        isLocked = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            guard count == self.lockCount, self.isLocked else { return }
+            self.withDevice { device in
+                if self.autoFocus, device.isFocusModeSupported(.locked) { device.focusMode = .locked }
+                if self.exposureMode == .auto, device.isExposureModeSupported(.locked) { device.exposureMode = .locked }
+            }
+        }
+    }
+
+    /// The caller sets the new focus and exposure modes.
+    private func releaseLock() {
+        lockCount += 1
+        guard isLocked else { return }
+        isLocked = false
+        withDevice { device in
+            if autoFocus, device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
+            if exposureMode == .auto, !(isRecording && lockWhenRecording),
+               device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposureMode = .continuousAutoExposure
             }
         }
@@ -1002,11 +1067,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     /// The big button and the volume buttons.
     func shutterPressed() {
-        if mode == .photo { photoPressed() } else { toggleRecording() }
-    }
-
-    func toggleRecording() {
-        if isRecording { stopRecording() } else { startRecording() }
+        if isRecording { stopRecording() } else { startAfterTimer() }
     }
 
     private func startRecording() {
@@ -1025,8 +1086,7 @@ final class CameraEngine: NSObject, ObservableObject {
             rotationAngle: rotation?.videoRotationAngleForHorizonLevelCapture ?? 90,
             look: saveLUTInVideo ? currentLook : LookState(),
             timing: timing,
-            audioSettings: mode != .video || audioOutput.connection(with: .audio) == nil
-                ? nil : audioOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov))
+            audioSettings: audioSettings)
 
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -1049,10 +1109,26 @@ final class CameraEngine: NSObject, ObservableObject {
                 let text = error.localizedDescription
                 DispatchQueue.main.async {
                     self.isRecording = false
+                    self.recordStart = nil
+                    self.unlockAfterTake()
                     self.message = text
                 }
             }
         }
+    }
+
+    /// Uncompressed 48 kHz sound, nil when there is no microphone or the mode has no sound.
+    private var audioSettings: [String: Any]? {
+        guard mode == .video, let connection = audioOutput.connection(with: .audio) else { return nil }
+        return [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: min(max(connection.audioChannels.count, 1), 2),
+            AVLinearPCMBitDepthKey: 24,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
     }
 
     /// Frame rate of the finished clip. Slow motion and time-lapse play at up to 30.
@@ -1068,6 +1144,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     func stopRecording() {
         guard isRecording else { return }
+        keepShotImage()
         isRecording = false
         isSaving = true
         recordStart = nil
@@ -1093,6 +1170,23 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
+    /// The small picture for the last-shot button.
+    private func keepShotImage() {
+        shotImage = nil
+        let table = selectedLook.flatMap { luts.table(for: $0) }
+        sampleScene { scene in
+            let image = scene.image(with: table)
+            DispatchQueue.main.async { self.shotImage = image }
+        }
+    }
+
+    private func setLastShot(_ id: String?, isVideo: Bool) {
+        guard let id else { return }
+        DispatchQueue.main.async { self.lastShot = Shot(id: id, isVideo: isVideo, image: self.shotImage) }
+    }
+
+    func forgetLastShot() { lastShot = nil }
+
     private func saveToPhotos(_ url: URL, dropped: Int) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
@@ -1101,11 +1195,15 @@ final class CameraEngine: NSObject, ObservableObject {
                 }
                 return
             }
+            var id: String?
             PHPhotoLibrary.shared().performChanges({
                 let options = PHAssetResourceCreationOptions()
                 options.shouldMoveFile = true
-                PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: url, options: options)
+                let request = PHAssetCreationRequest.forAsset()
+                request.addResource(with: .video, fileURL: url, options: options)
+                id = request.placeholderForCreatedAsset?.localIdentifier
             }, completionHandler: { success, _ in
+                if success { self.setLastShot(id, isVideo: true) }
                 var text: String?
                 if !success {
                     text = "Could not save to Photos. The clip is in Files > On My iPhone > Akaar Cam."
@@ -1119,19 +1217,23 @@ final class CameraEngine: NSObject, ObservableObject {
 
     // MARK: Photos
 
-    private func photoPressed() {
+    private func startAfterTimer() {
         guard isReady, !isSaving else { return }
         if countdown > 0 { return cancelCountdown() }
-        guard timerSeconds > 0 else { return takePhoto() }
+        guard timerSeconds > 0 else { return shoot() }
         countdown = timerSeconds
         countdownTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.countdown -= 1
             if self.countdown <= 0 {
                 self.cancelCountdown()
-                self.takePhoto()
+                self.shoot()
             }
         }
+    }
+
+    private func shoot() {
+        if mode == .photo { takePhoto() } else { startRecording() }
     }
 
     private func cancelCountdown() {
@@ -1142,6 +1244,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     private func takePhoto() {
         guard mode == .photo, isReady, !isSaving else { return }
+        keepShotImage()
         isSaving = true
         let raw = photoRaw ? photoFormat : 0
         let size = photoSize == .full && canShoot48 ? fullPhotoSize : normalPhotoSize
@@ -1201,9 +1304,13 @@ final class CameraEngine: NSObject, ObservableObject {
                 DispatchQueue.main.async { self.saveEnded("Allow Photos access in Settings to save photos.") }
                 return
             }
+            var id: String?
             PHPhotoLibrary.shared().performChanges({
-                PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil)
+                let request = PHAssetCreationRequest.forAsset()
+                request.addResource(with: .photo, data: data, options: nil)
+                id = request.placeholderForCreatedAsset?.localIdentifier
             }, completionHandler: { success, _ in
+                if success { self.setLastShot(id, isVideo: false) }
                 let text = success ? (lutFailed ? "Saved without the LUT." : nil) : "The photo could not be saved."
                 DispatchQueue.main.async { self.saveEnded(text) }
             })
@@ -1301,6 +1408,13 @@ final class CameraEngine: NSObject, ObservableObject {
             stopRecording()
         }
     }
+
+    #if targetEnvironment(simulator)
+    func fakeShot() {
+        let pixels = (0..<14_400).map { SIMD4<Float>(Float($0 % 120) / 120, 0.5, 0.4, 1) }
+        lastShot = Shot(id: "", isVideo: true, image: ThumbnailScene(logPixels: pixels, mirror: false).image(with: nil))
+    }
+    #endif
 
     private static func freeBytes() -> Int64 {
         let home = URL(fileURLWithPath: NSHomeDirectory())

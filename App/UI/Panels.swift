@@ -13,7 +13,7 @@ struct LUTPanel: View {
 
     private let refresh = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
-    private var visibleLooks: [Look] { luts.looks.filter { $0.category == category } }
+    private var visibleLooks: [Look] { luts.looks(in: category) }
 
     var body: some View {
         VStack(spacing: 12) {
@@ -37,6 +37,7 @@ struct LUTPanel: View {
                         chip(name: look.name, image: thumbnails[look.id], selected: engine.selectedLook == look) {
                             engine.select(look)
                         }
+                        .overlay(alignment: .topTrailing) { heart(look) }
                         .contextMenu {
                             if look.fileURL != nil {
                                 Button("Delete", role: .destructive) { engine.deleteLUT(look) }
@@ -65,10 +66,13 @@ struct LUTPanel: View {
             }
         }
         .onAppear {
-            category = engine.selectedLook?.category ?? luts.categories.first ?? ""
+            category = startCategory
             updateThumbnails()
         }
         .onChange(of: category) { _, _ in updateThumbnails() }
+        .onChange(of: luts.categories) { _, names in
+            if !names.contains(category) { category = startCategory }
+        }
         .onReceive(refresh) { _ in
             // Leave the processor free while recording.
             if !engine.isRecording { updateThumbnails() }
@@ -78,6 +82,34 @@ struct LUTPanel: View {
                 engine.importLUT(from: url)
                 if let look = engine.selectedLook { category = look.category }
             }
+        }
+    }
+
+    private var startCategory: String {
+        if let look = engine.selectedLook, !luts.isFavorite(look) { return look.category }
+        return luts.categories.first ?? ""
+    }
+
+    /// On the selected LUT it is a button, on other favorites only a mark.
+    @ViewBuilder private func heart(_ look: Look) -> some View {
+        let isFavorite = luts.isFavorite(look)
+        if engine.selectedLook == look {
+            Button { luts.toggleFavorite(look) } label: {
+                Image(systemName: isFavorite ? "heart.fill" : "heart")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(isFavorite ? Color.red : Color.white)
+                    .frame(width: 34, height: 34)
+                    .background(Color.black.opacity(0.5), in: Circle())
+                    .padding(3)
+            }
+            .accessibilityLabel(isFavorite ? "Remove from favorites" : "Add to favorites")
+        } else if isFavorite {
+            Image(systemName: "heart.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.red)
+                .shadow(radius: 2)
+                .padding(7)
+                .allowsHitTesting(false)
         }
     }
 

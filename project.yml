@@ -9,7 +9,7 @@ settings:
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
     TARGETED_DEVICE_FAMILY: "1"
-    MARKETING_VERSION: "1.1"
+    MARKETING_VERSION: "1.2"
     CURRENT_PROJECT_VERSION: "1"
 targets:
   AkaarCam:
@@ -38,6 +38,7 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
         NSCameraUsageDescription: Akaar Cam uses the camera to record video.
         NSMicrophoneUsageDescription: Akaar Cam uses the microphone to record sound with your video.
+        NSPhotoLibraryUsageDescription: Akaar Cam shows your last clip or photo.
         NSPhotoLibraryAddUsageDescription: Akaar Cam saves your videos to Photos.
 schemes:
   AkaarCam:
