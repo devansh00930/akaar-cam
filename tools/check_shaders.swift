@@ -9,12 +9,12 @@ guard let device = MTLCreateSystemDefaultDevice() ?? MTLCopyAllDevices().first e
 }
 do {
     let library = try device.makeLibrary(source: source, options: nil)
-    let missing = ["recordFrame", "recordLog", "recordNormal", "developRaw", "shrinkLog", "calmFrame", "calmLog", "measureFrame", "previewVertex", "previewFragment", "previewLogFragment", "previewNormalFragment"].filter { !library.functionNames.contains($0) }
+    let missing = ["recordFrame", "recordLog", "recordNormal", "developRaw", "shrinkLog", "calmFrame", "calmLog", "measureFrame", "backdropStart", "backdropSpread", "backdropPolish", "previewVertex", "previewFragment", "previewLogFragment", "previewNormalFragment"].filter { !library.functionNames.contains($0) }
     if !missing.isEmpty {
         print("error: missing shader functions \(missing)")
         exit(1)
     }
-    for name in ["recordFrame", "recordLog", "recordNormal", "developRaw", "shrinkLog", "calmFrame", "calmLog", "measureFrame"] {
+    for name in ["recordFrame", "recordLog", "recordNormal", "developRaw", "shrinkLog", "calmFrame", "calmLog", "measureFrame", "backdropStart", "backdropSpread", "backdropPolish"] {
         _ = try device.makeComputePipelineState(function: library.makeFunction(name: name)!)
     }
     for name in ["previewFragment", "previewLogFragment", "previewNormalFragment"] {

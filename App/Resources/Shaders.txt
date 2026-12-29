@@ -11,6 +11,10 @@ struct FrameUniforms {
     float peaking;   // 1 = mark sharp edges
     float bt601;     // 1 = 8-bit frame uses the BT.601 matrix
     float plain;     // 1 = photo mode: no LUT means the normal picture
+    float sharpen;   // 0...1
+    float vignette;  // 0...1
+    float blur;      // how much of the blurred background is used, 0 = off
+    float maskTurn;  // quarter turns from the camera picture to the person mask
 };
 
 // HLG signal -> scene light
@@ -60,6 +64,59 @@ static float3 normalToLog(float3 rgb) {
     return float3(sceneToLog(dot(s, float3(0.627404f, 0.329283f, 0.043313f))),
                   sceneToLog(dot(s, float3(0.069097f, 0.919540f, 0.011362f))),
                   sceneToLog(dot(s, float3(0.016392f, 0.088013f, 0.895595f))));
+}
+
+// Log curve back to scene light
+static float logToScene(float p) {
+    if (p >= 0.20855f) { return exp2((p - 0.69336945f) / 0.08550479f) - 0.00964052f; }
+    return sqrt(max(p, 0.0f) / 47.28711236f) - 0.05641088f;
+}
+
+// ---------- effects that a LUT cannot do ----------
+
+// The person mask is upright, the camera picture is not
+static float2 maskPoint(float2 uv, float turn) {
+    if (turn < 0.5f) { return uv; }
+    if (turn < 1.5f) { return float2(1.0f - uv.y, uv.x); }
+    if (turn < 2.5f) { return 1.0f - uv; }
+    return float2(uv.y, 1.0f - uv.x);
+}
+
+// Brightness with more or less edge contrast. `reach` is in pixels.
+static float sharpLuma(texture2d<float, access::sample> tex, float2 uv, float reach, constant FrameUniforms &u) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float y = tex.sample(s, uv).r;
+    if (u.sharpen <= 0.0f) { return y; }
+    float2 d = reach / float2(float(tex.get_width()), float(tex.get_height()));
+    float around = tex.sample(s, uv + float2(d.x, 0.0f)).r + tex.sample(s, uv - float2(d.x, 0.0f)).r
+                 + tex.sample(s, uv + float2(0.0f, d.y)).r + tex.sample(s, uv - float2(0.0f, d.y)).r;
+    return clamp(y + clamp((y - around * 0.25f) * 1.8f * u.sharpen, -0.06f, 0.06f), 0.0f, 1.0f);
+}
+
+static float3 sharpLog(texture2d<float, access::sample> tex, float2 uv, float reach, constant FrameUniforms &u) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float3 rgb = tex.sample(s, uv).rgb;
+    if (u.sharpen <= 0.0f) { return rgb; }
+    float2 d = reach / float2(float(tex.get_width()), float(tex.get_height()));
+    float3 around = tex.sample(s, uv + float2(d.x, 0.0f)).rgb + tex.sample(s, uv - float2(d.x, 0.0f)).rgb
+                  + tex.sample(s, uv + float2(0.0f, d.y)).rgb + tex.sample(s, uv - float2(0.0f, d.y)).rgb;
+    float more = dot(rgb - around * 0.25f, float3(0.2126f, 0.7152f, 0.0722f)) * 1.8f * u.sharpen;
+    return rgb + clamp(more, -0.06f, 0.06f);
+}
+
+static float3 addEffects(float3 logRGB, float2 uv, texture2d<float, access::sample> backdrop,
+                         texture2d<float, access::sample> mask, constant FrameUniforms &u) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    if (u.blur > 0.0f) {
+        float person = smoothstep(0.35f, 0.75f, mask.sample(s, maskPoint(uv, u.maskTurn)).r);
+        logRGB = mix(logRGB, backdrop.sample(s, uv).rgb, (1.0f - person) * u.blur);
+    }
+    if (u.vignette > 0.0f) {
+        float2 d = uv - 0.5f;
+        float dark = 0.22f * u.vignette * smoothstep(0.12f, 1.0f, dot(d, d) * 2.0f);
+        logRGB = max(logRGB - dark, min(logRGB, float3(0.15f)));      // 0.15 is black
+    }
+    return logRGB;
 }
 
 static float3 applyLook(float3 logRGB, texture3d<float, access::sample> lut, constant FrameUniforms &u) {
@@ -329,6 +386,86 @@ kernel void measureFrame(texture2d<float, access::sample> now [[texture(0)]],
     out[gid.y * grid.x + gid.x] = float2(level, moved) / 9.0f;
 }
 
+// ---------- blurred background ----------
+
+// Must match BackdropUniforms in BackdropMaker.swift
+struct BackdropUniforms {
+    float radius;    // in pixels of the small picture
+    float turn;
+    float normal;    // 1 = 8-bit normal picture, 0 = HLG
+    float bt601;
+};
+
+// Small picture in scene light, with the person taken out. w = how much background there is.
+kernel void backdropStart(texture2d<float, access::sample> yIn  [[texture(0)]],
+                          texture2d<float, access::sample> cIn  [[texture(1)]],
+                          texture2d<float, access::sample> mask [[texture(2)]],
+                          texture2d<float, access::write>  out  [[texture(3)]],
+                          constant BackdropUniforms &b          [[buffer(0)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    if (gid.x >= out.get_width() || gid.y >= out.get_height()) { return; }
+    float2 size = float2(float(out.get_width()), float(out.get_height()));
+    float3 sum = float3(0.0f);
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            float2 uv = (float2(float(gid.x), float(gid.y)) + (float2(float(i), float(j)) + 0.5f) * 0.25f) / size;
+            float y = yIn.sample(s, uv).r;
+            float2 c = cIn.sample(s, uv).rg;
+            float3 logRGB;
+            if (b.normal > 0.5f) {
+                float2 d = (c * 255.0f - 128.0f) / 255.0f;
+                float3 rgb = b.bt601 > 0.5f
+                    ? float3(y + 1.402f * d.y, y - 0.344136f * d.x - 0.714136f * d.y, y + 1.772f * d.x)
+                    : float3(y + 1.5748f * d.y, y - 0.187324f * d.x - 0.468124f * d.y, y + 1.8556f * d.x);
+                logRGB = normalToLog(clamp(rgb, 0.0f, 1.0f));
+            } else {
+                logRGB = cameraToLog(y, c);
+            }
+            sum += float3(logToScene(logRGB.x), logToScene(logRGB.y), logToScene(logRGB.z));
+        }
+    }
+    float2 at = (float2(float(gid.x), float(gid.y)) + 0.5f) / size;
+    float background = max(1.0f - smoothstep(0.1f, 0.45f, mask.sample(s, maskPoint(at, b.turn)).r), 0.002f);
+    out.write(float4(sum / 16.0f * background, background), gid);
+}
+
+// Round blur, like a lens
+kernel void backdropSpread(texture2d<float, access::sample> in  [[texture(0)]],
+                           texture2d<float, access::write>  out [[texture(3)]],
+                           constant BackdropUniforms &b         [[buffer(0)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    if (gid.x >= out.get_width() || gid.y >= out.get_height()) { return; }
+    float2 size = float2(float(out.get_width()), float(out.get_height()));
+    float4 sum = float4(0.0f);
+    for (int i = 0; i < 64; i++) {
+        float r = b.radius * sqrt((float(i) + 0.5f) / 64.0f);
+        float a = float(i) * 2.39996323f;
+        sum += in.sample(s, (float2(float(gid.x), float(gid.y)) + 0.5f + float2(cos(a), sin(a)) * r) / size);
+    }
+    out.write(sum / 64.0f, gid);
+}
+
+// Hides the pattern of the round blur and goes back to log
+kernel void backdropPolish(texture2d<float, access::sample> in  [[texture(0)]],
+                           texture2d<float, access::write>  out [[texture(3)]],
+                           constant BackdropUniforms &b         [[buffer(0)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    if (gid.x >= out.get_width() || gid.y >= out.get_height()) { return; }
+    float2 size = float2(float(out.get_width()), float(out.get_height()));
+    float4 sum = float4(0.0f);
+    for (int j = -1; j <= 1; j++) {
+        for (int i = -1; i <= 1; i++) {
+            float2 d = float2(float(i), float(j)) * max(0.7f, b.radius * 0.14f);
+            sum += in.sample(s, (float2(float(gid.x), float(gid.y)) + 0.5f + d) / size);
+        }
+    }
+    float3 scene = float3(sum.x, sum.y, sum.z) / max(sum.w, 0.0001f);
+    out.write(float4(sceneToLog(scene.x), sceneToLog(scene.y), sceneToLog(scene.z), 1.0f), gid);
+}
+
 // ---------- recording: 10-bit Rec.709-tagged out ----------
 static float lumaOf(float3 rgb) { return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)); }
 
@@ -349,6 +486,8 @@ kernel void recordFrame(texture2d<float, access::sample> yIn   [[texture(0)]],
                         texture2d<float, access::write>  yOut  [[texture(2)]],
                         texture2d<float, access::write>  cOut  [[texture(3)]],
                         texture3d<float, access::sample> lut   [[texture(4)]],
+                        texture2d<float, access::sample> backdrop [[texture(5)]],
+                        texture2d<float, access::sample> mask  [[texture(6)]],
                         constant FrameUniforms &u              [[buffer(0)]],
                         uint2 gid [[thread_position_in_grid]]) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -359,7 +498,7 @@ kernel void recordFrame(texture2d<float, access::sample> yIn   [[texture(0)]],
         for (uint i = 0; i < 2; i++) {
             uint2 p = uint2(gid.x * 2 + i, gid.y * 2 + j);
             float2 uv = (float2(float(p.x), float(p.y)) + 0.5f) / size;
-            float3 rgb = applyLook(cameraToLog(yIn.sample(s, uv).r, cIn.sample(s, uv).rg), lut, u);
+            float3 rgb = applyLook(addEffects(cameraToLog(sharpLuma(yIn, uv, 1.0f, u), cIn.sample(s, uv).rg), uv, backdrop, mask, u), lut, u);
             yOut.write(lumaCode(rgb), p);
             sum += rgb;
         }
@@ -372,6 +511,8 @@ kernel void recordNormal(texture2d<float, access::sample> yIn   [[texture(0)]],
                          texture2d<float, access::write>  yOut  [[texture(2)]],
                          texture2d<float, access::write>  cOut  [[texture(3)]],
                          texture3d<float, access::sample> lut   [[texture(4)]],
+                         texture2d<float, access::sample> backdrop [[texture(5)]],
+                         texture2d<float, access::sample> mask  [[texture(6)]],
                          constant FrameUniforms &u              [[buffer(0)]],
                          uint2 gid [[thread_position_in_grid]]) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -382,7 +523,7 @@ kernel void recordNormal(texture2d<float, access::sample> yIn   [[texture(0)]],
         for (uint i = 0; i < 2; i++) {
             uint2 p = uint2(gid.x * 2 + i, gid.y * 2 + j);
             float2 uv = (float2(float(p.x), float(p.y)) + 0.5f) / size;
-            float3 rgb = applyLook(normalToLog(normalRGB(yIn.sample(s, uv).r, cIn.sample(s, uv).rg, u)), lut, u);
+            float3 rgb = applyLook(addEffects(normalToLog(normalRGB(sharpLuma(yIn, uv, 1.0f, u), cIn.sample(s, uv).rg, u)), uv, backdrop, mask, u), lut, u);
             yOut.write(lumaCode(rgb), p);
             sum += rgb;
         }
@@ -394,6 +535,8 @@ kernel void recordLog(texture2d<float, access::sample> in    [[texture(0)]],
                       texture2d<float, access::write>  yOut  [[texture(2)]],
                       texture2d<float, access::write>  cOut  [[texture(3)]],
                       texture3d<float, access::sample> lut   [[texture(4)]],
+                      texture2d<float, access::sample> backdrop [[texture(5)]],
+                      texture2d<float, access::sample> mask  [[texture(6)]],
                       constant FrameUniforms &u              [[buffer(0)]],
                       uint2 gid [[thread_position_in_grid]]) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -404,7 +547,7 @@ kernel void recordLog(texture2d<float, access::sample> in    [[texture(0)]],
         for (uint i = 0; i < 2; i++) {
             uint2 p = uint2(gid.x * 2 + i, gid.y * 2 + j);
             float2 uv = (float2(float(p.x), float(p.y)) + 0.5f) / size;
-            float3 rgb = applyLook(in.sample(s, uv).rgb, lut, u);
+            float3 rgb = applyLook(addEffects(sharpLog(in, uv, 1.0f, u), uv, backdrop, mask, u), lut, u);
             yOut.write(lumaCode(rgb), p);
             sum += rgb;
         }
@@ -443,18 +586,22 @@ fragment float4 previewFragment(PreviewVertex in [[stage_in]],
                                 texture2d<float, access::sample> yIn [[texture(0)]],
                                 texture2d<float, access::sample> cIn [[texture(1)]],
                                 texture3d<float, access::sample> lut [[texture(2)]],
+                                texture2d<float, access::sample> backdrop [[texture(3)]],
+                                texture2d<float, access::sample> mask [[texture(4)]],
                                 constant FrameUniforms &u            [[buffer(0)]]) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 uv = sensorUV(in.uv, u);
-    return float4(finishPreview(cameraToLog(yIn.sample(s, uv).r, cIn.sample(s, uv).rg), in.position, lut, u), 1.0f);
+    return float4(finishPreview(addEffects(cameraToLog(sharpLuma(yIn, uv, 2.5f, u), cIn.sample(s, uv).rg), uv, backdrop, mask, u), in.position, lut, u), 1.0f);
 }
 
 fragment float4 previewLogFragment(PreviewVertex in [[stage_in]],
                                    texture2d<float, access::sample> frame [[texture(0)]],
                                    texture3d<float, access::sample> lut   [[texture(2)]],
+                                   texture2d<float, access::sample> backdrop [[texture(3)]],
+                                   texture2d<float, access::sample> mask [[texture(4)]],
                                    constant FrameUniforms &u              [[buffer(0)]]) {
-    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    return float4(finishPreview(frame.sample(s, sensorUV(in.uv, u)).rgb, in.position, lut, u), 1.0f);
+    float2 uv = sensorUV(in.uv, u);
+    return float4(finishPreview(addEffects(sharpLog(frame, uv, 2.5f, u), uv, backdrop, mask, u), in.position, lut, u), 1.0f);
 }
 
 // Without a LUT this shows the normal picture, because photos are not saved in log.
@@ -462,11 +609,13 @@ fragment float4 previewNormalFragment(PreviewVertex in [[stage_in]],
                                       texture2d<float, access::sample> yIn [[texture(0)]],
                                       texture2d<float, access::sample> cIn [[texture(1)]],
                                       texture3d<float, access::sample> lut [[texture(2)]],
+                                      texture2d<float, access::sample> backdrop [[texture(3)]],
+                                      texture2d<float, access::sample> mask [[texture(4)]],
                                       constant FrameUniforms &u            [[buffer(0)]]) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 uv = sensorUV(in.uv, u);
-    float3 normal = normalRGB(yIn.sample(s, uv).r, cIn.sample(s, uv).rg, u);
-    float3 rgb = finishPreview(normalToLog(normal), in.position, lut, u);
+    float3 normal = normalRGB(sharpLuma(yIn, uv, 2.5f, u), cIn.sample(s, uv).rg, u);
+    float3 rgb = finishPreview(addEffects(normalToLog(normal), uv, backdrop, mask, u), in.position, lut, u);
     bool plain = u.useLUT < 0.5f && u.plain > 0.5f;
     return float4(plain ? normal : rgb, 1.0f);
 }

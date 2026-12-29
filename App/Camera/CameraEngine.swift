@@ -53,6 +53,9 @@ final class CameraEngine: NSObject, ObservableObject {
 
     @Published private(set) var selectedLook: Look?      // nil = flat log
     @Published private(set) var strength: Float = 1
+    @Published private(set) var edits = Edits()
+    /// Normal video and photos: no log, no LUT, no edits, no RAW. Nothing of that is lost.
+    @Published private(set) var simple: Bool
     @Published var saveLUTInVideo: Bool {
         didSet { UserDefaults.standard.set(saveLUTInVideo, forKey: "saveLUTInVideo") }
     }
@@ -97,6 +100,11 @@ final class CameraEngine: NSObject, ObservableObject {
     private var setupCount = 0                             // main
     private var lockCount = 0                              // main
     private var shotImage: CGImage?                        // main
+    private var isBaking = false                           // main
+    private var bakeAgain = false                          // main
+    private let bakeQueue = DispatchQueue(label: "akaar.bake", qos: .userInitiated)
+    private var backdropMaker: BackdropMaker?              // dataQueue
+    private var frameRate = 30                             // dataQueue
     private var lastGood: Setup?                           // main
     private var fullPhotoSize = CMVideoDimensions(width: 4032, height: 3024)      // main
     private var normalPhotoSize = CMVideoDimensions(width: 4032, height: 3024)    // main
@@ -122,6 +130,8 @@ final class CameraEngine: NSObject, ObservableObject {
     // Shared with the preview
     private let lock = NSLock()
     private var frame: FrameSource?
+    private var backdrop: Backdrop?
+    private var uprightAngle = 90
     private var look = LookState()
     private var aids = PreviewAids()
     private var clipLevel: Float = 0.80
@@ -147,6 +157,7 @@ final class CameraEngine: NSObject, ObservableObject {
         fps = frameRates.contains(savedFPS) ? savedFPS : 25
         stabilization = defaults.object(forKey: "stabilization") as? Bool ?? true
         saveLUTInVideo = defaults.bool(forKey: "saveLUTInVideo")
+        simple = defaults.bool(forKey: "simple")
         lockWhenRecording = defaults.object(forKey: "lockWhenRecording") as? Bool ?? true
         photoSize = PhotoSize(rawValue: defaults.string(forKey: "photoSize") ?? "") ?? .standard
         photoRaw = defaults.bool(forKey: "photoRaw")
@@ -173,10 +184,12 @@ final class CameraEngine: NSObject, ObservableObject {
         } else {
             selectedLook = luts.defaultLook
         }
+        edits = Edits(saved: defaults.dictionary(forKey: "edits"))
         updateLook()
         if let processor {
             developer = RawDeveloper(processor: processor)
             reducer = try? NoiseReducer(processor: processor)
+            backdropMaker = try? BackdropMaker(processor: processor)
         }
 
         let center = NotificationCenter.default
@@ -263,7 +276,7 @@ final class CameraEngine: NSObject, ObservableObject {
     // MARK: Modes
 
     /// RAW frames are used for normal video only.
-    var usesRaw: Bool { mode == .video && captureMode == .raw }
+    var usesRaw: Bool { mode == .video && captureMode == .raw && !simple }
 
     /// What the camera runs at in the current mode.
     private var cameraRate: Int {
@@ -299,6 +312,22 @@ final class CameraEngine: NSObject, ObservableObject {
         updateLenses()
         updateLook()
         applyFormat()
+    }
+
+    /// ProRAW is a developer format, so Simple does not use it.
+    var usesPhotoRaw: Bool { photoRaw && canShootRaw && !simple }
+
+    func setSimple(_ value: Bool) {
+        guard !isRecording, !isSaving, value != simple else { return }
+        let before = usesRaw
+        simple = value
+        UserDefaults.standard.set(value, forKey: "simple")
+        if usesRaw, fps > 30 { fps = 30 }
+        updateLook()
+        if usesRaw != before {
+            updateLenses()
+            applyFormat()
+        }
     }
 
     func setPhotoSize(_ value: PhotoSize) {
@@ -416,7 +445,7 @@ final class CameraEngine: NSObject, ObservableObject {
         applyFormat()
     }
 
-    var availableFrameRates: [Int] { frameRates.filter { captureMode == .standard || $0 <= 30 } }
+    var availableFrameRates: [Int] { frameRates.filter { !usesRaw || $0 <= 30 } }
 
     private func applyFormat() {
         let mode = self.mode, raw = usesRaw
@@ -782,12 +811,19 @@ final class CameraEngine: NSObject, ObservableObject {
         aids.plain = mode == .photo
         clipLevel = 0.80
         frame = nil
+        backdrop = nil
         lock.unlock()
         lastGood = currentSetup
-        dataQueue.async { self.reducer?.reset() }
+        let rate = cameraRate
+        dataQueue.async { [self] in
+            reducer?.reset()
+            backdropMaker?.reset()
+            frameRate = rate
+        }
         zoom = 1
         // A new lens starts in auto.
         updateAids()
+        updateLook()
         allAuto()
         updateStorage()
         isReady = true
@@ -1007,15 +1043,115 @@ final class CameraEngine: NSObject, ObservableObject {
         luts.delete(look)
     }
 
+    // MARK: Edits
+
+    /// Blur needs normal video frames.
+    var canBlur: Bool { !usesRaw && mode != .slowMotion }
+
+    /// There is a LUT or an edit on screen.
+    var hasLook: Bool { !simple && (selectedLook != nil || !edits.isEmpty) }
+
+    /// The video file gets what is on screen. Off = flat log.
+    var savesLook: Bool { simple || (saveLUTInVideo && hasLook) }
+
+    func setEdit(_ tool: EditTool, _ value: Float) {
+        // The first edit ever switches saving on, so the change is not missing in the clip.
+        if edits.isEmpty, value != 0, !UserDefaults.standard.bool(forKey: "knowsEdits") {
+            UserDefaults.standard.set(true, forKey: "knowsEdits")
+            saveLUTInVideo = true
+        }
+        edits[tool] = value
+        UserDefaults.standard.set(edits.values, forKey: "edits")
+        updateLook()
+    }
+
+    func resetEdits() {
+        edits = Edits()
+        UserDefaults.standard.removeObject(forKey: "edits")
+        updateLook()
+    }
+
+    /// What has to be mixed into one LUT. nil = the selected LUT can be used as it is.
+    private struct Recipe {
+        let edits: Edits
+        let base: LUTTable?      // the picture without a LUT: normal in photos, flat log in video
+        let look: LUTTable?
+        let strength: Float
+
+        func table() -> LUTTable {
+            let graded = edits.combined(with: look ?? base, strength: look == nil ? 1 : strength)
+            guard look != nil, strength < 1, let base,
+                  case .float(let size, var rgb) = graded,
+                  case .float(_, let plain) = edits.combined(with: base, strength: 1),
+                  case .float(_, let full) = edits.combined(with: look, strength: 1) else { return graded }
+            for i in rgb.indices { rgb[i] = plain[i] + (full[i] - plain[i]) * strength }
+            return .float(size: size, rgb: rgb)
+        }
+    }
+
+    private var recipe: Recipe? {
+        guard !simple else { return nil }
+        let isPhoto = mode == .photo
+        guard edits.changesColor || (isPhoto && selectedLook != nil && strength < 1)
+                || (isPhoto && selectedLook == nil && !edits.isEmpty) else { return nil }
+        return Recipe(edits: edits, base: isPhoto ? luts.natural.flatMap { luts.table(for: $0) } : nil,
+                      look: selectedLook.flatMap { luts.table(for: $0) }, strength: strength)
+    }
+
     private func updateLook() {
         var state = LookState()
-        if let processor, let selectedLook {
-            state.lut = luts.texture(for: selectedLook, device: processor.device)
+        if simple {
+            // Photos are normal pictures already. Video becomes one with the Natural LUT.
+            if let processor, mode != .photo, let natural = luts.natural {
+                state.lut = luts.texture(for: natural, device: processor.device)
+            }
+        } else {
+            state.sharpen = edits[.sharpness]
+            state.vignette = edits[.vignette]
+            state.blur = canBlur ? edits[.blur] : 0
+            if recipe != nil {
+                lock.lock()
+                state.lut = look.lut        // stays until the new one is ready
+                state.strength = look.strength
+                lock.unlock()
+                bake()
+            } else if let processor, let selectedLook {
+                state.lut = luts.texture(for: selectedLook, device: processor.device)
+                state.strength = strength
+            }
         }
-        state.strength = strength
         lock.lock()
         look = state
         lock.unlock()
+    }
+
+    /// Makes the mixed LUT off the main thread. While a slider moves, only the newest values are used.
+    private func bake() {
+        guard let recipe, let device = processor?.device else { return }
+        if isBaking {
+            bakeAgain = true
+            return
+        }
+        isBaking = true
+        bakeQueue.async {
+            var texture: MTLTexture?
+            if case .float(let size, let rgb) = recipe.table() {
+                texture = LUTStore.texture(size: size, rgb: rgb, device: device)
+            }
+            DispatchQueue.main.async {
+                self.isBaking = false
+                if let texture, self.recipe != nil {
+                    self.lock.lock()
+                    self.look.lut = texture
+                    self.look.strength = 1
+                    self.lock.unlock()
+                }
+                if self.bakeAgain {
+                    self.bakeAgain = false
+                    self.bake()
+                }
+            }
+        }
     }
 
     private func updateAids() {
@@ -1025,11 +1161,11 @@ final class CameraEngine: NSObject, ObservableObject {
         lock.unlock()
     }
 
-    func latestFrame() -> (source: FrameSource, look: LookState, aids: PreviewAids)? {
+    func latestFrame() -> (source: FrameSource, backdrop: Backdrop?, look: LookState, aids: PreviewAids)? {
         lock.lock()
         defer { lock.unlock() }
         guard let frame else { return nil }
-        return (frame, look, aids)
+        return (frame, backdrop, look, aids)
     }
 
     /// A small log picture of the current scene, made off the main thread.
@@ -1076,15 +1212,12 @@ final class CameraEngine: NSObject, ObservableObject {
             message = "Not enough free space to record."
             return
         }
-        lock.lock()
-        let currentLook = look
-        lock.unlock()
         let settings = RecordingSettings(
             width: Int(cameraResolution.width),
             height: Int(cameraResolution.height),
             fps: clipRate,
             rotationAngle: rotation?.videoRotationAngleForHorizonLevelCapture ?? 90,
-            look: saveLUTInVideo ? currentLook : LookState(),
+            savesLook: savesLook,
             timing: timing,
             audioSettings: audioSettings)
 
@@ -1092,7 +1225,7 @@ final class CameraEngine: NSObject, ObservableObject {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd_HHmmss"
         let kind = (mode == .slowMotion ? "SLOW_" : mode == .timeLapse ? "LAPSE_" : "")
-            + (saveLUTInVideo && selectedLook != nil ? "LUT" : "LOG")
+            + (simple ? "VIDEO" : savesLook ? "LUT" : "LOG")
         let name = "AKAAR_\(kind)_\(formatter.string(from: Date())).mov"
         let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(name)
@@ -1173,9 +1306,10 @@ final class CameraEngine: NSObject, ObservableObject {
     /// The small picture for the last-shot button.
     private func keepShotImage() {
         shotImage = nil
-        let table = selectedLook.flatMap { luts.table(for: $0) }
+        let recipe = self.recipe
+        let table = (simple ? luts.natural : selectedLook).flatMap { luts.table(for: $0) }
         sampleScene { scene in
-            let image = scene.image(with: table)
+            let image = scene.image(with: recipe?.table() ?? table)
             DispatchQueue.main.async { self.shotImage = image }
         }
     }
@@ -1246,7 +1380,7 @@ final class CameraEngine: NSObject, ObservableObject {
         guard mode == .photo, isReady, !isSaving else { return }
         keepShotImage()
         isSaving = true
-        let raw = photoRaw ? photoFormat : 0
+        let raw = usesPhotoRaw ? photoFormat : 0
         let size = photoSize == .full && canShoot48 ? fullPhotoSize : normalPhotoSize
         let angle = rotation?.videoRotationAngleForHorizonLevelCapture ?? 90
         let flash = flashOn && hasFlash
@@ -1289,11 +1423,14 @@ final class CameraEngine: NSObject, ObservableObject {
         let isRaw = photo.isRawPhoto
         DispatchQueue.main.async { [self] in
             // ProRAW stays untouched. A normal photo gets the LUT that is on screen.
-            let table = isRaw ? nil : selectedLook.flatMap { luts.table(for: $0) }
-            let strength = self.strength
+            let recipe = isRaw ? nil : self.recipe
+            let table = isRaw || simple ? nil : selectedLook.flatMap { luts.table(for: $0) }
+            let effects = isRaw || simple ? PhotoEffects()
+                : PhotoEffects(sharpen: edits[.sharpness], vignette: edits[.vignette], blur: edits[.blur])
             DispatchQueue.global(qos: .userInitiated).async {
-                let graded = table.flatMap { PhotoGrader.grade(data, table: $0, strength: strength) }
-                self.savePhoto(graded ?? data, lutFailed: table != nil && graded == nil)
+                guard recipe != nil || table != nil || !effects.isEmpty else { return self.savePhoto(data, lutFailed: false) }
+                let graded = PhotoGrader.grade(data, table: recipe?.table() ?? table, strength: 1, effects: effects)
+                self.savePhoto(graded ?? data, lutFailed: graded == nil)
             }
         }
     }
@@ -1311,7 +1448,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 id = request.placeholderForCreatedAsset?.localIdentifier
             }, completionHandler: { success, _ in
                 if success { self.setLastShot(id, isVideo: false) }
-                let text = success ? (lutFailed ? "Saved without the LUT." : nil) : "The photo could not be saved."
+                let text = success ? (lutFailed ? "Saved without the LUT and edits." : nil) : "The photo could not be saved."
                 DispatchQueue.main.async { self.saveEnded(text) }
             })
         }
@@ -1351,6 +1488,11 @@ final class CameraEngine: NSObject, ObservableObject {
                 guard recorder?.hasFailed == true else { return }
                 DispatchQueue.main.async { self.stopRecording() }
             }
+        }
+        if let angle = rotation?.videoRotationAngleForHorizonLevelCapture {
+            lock.lock()
+            uprightAngle = (Int(angle.rounded()) % 360 + 360) % 360
+            lock.unlock()
         }
         statusTicks += 1
         if statusTicks % 4 == 0, usesRaw, isReady { sessionQueue.async { self.checkRaw() } }
@@ -1447,6 +1589,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
             guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
             lock.lock()
             let raw = rawFeed, covered = rawArrived
+            let look = self.look, blur = look.blur, angle = uprightAngle
             lock.unlock()
             if raw, covered { return }
             let source: FrameSource
@@ -1456,11 +1599,23 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
             case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: source = .normal(buffer)
             default: return
             }
+            var behind: Backdrop?
+            if blur > 0, !raw {
+                var clean: CleanPlanes?
+                var eightBit = true
+                if case .video(_, let planes) = source {
+                    clean = planes
+                    eightBit = false
+                }
+                behind = backdropMaker?.make(from: buffer, clean: clean, eightBit: eightBit, amount: blur,
+                                             angle: angle, rate: frameRate)
+            }
             lock.lock()
             frame = source
+            backdrop = behind
             lock.unlock()
             if raw { return }
-            recorder?.append(source, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+            recorder?.append(source, backdrop: behind, look: look, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
         } else {
             recorder?.appendAudio(sampleBuffer)
         }
@@ -1494,11 +1649,13 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
             let picture = (reduceNoise ? reducer?.clean(developed.texture) : nil) ?? developed.texture
             lock.lock()
             frame = .log(picture)
+            backdrop = nil
+            let look = self.look
             rawArrived = true
             clipLevel = developed.clip
             if aids.zebra > 0 { aids.zebra = developed.clip }
             lock.unlock()
-            recorder?.append(.log(picture), at: time)
+            recorder?.append(.log(picture), backdrop: nil, look: look, at: time)
 
             rawCount += 1
             let elapsed = Date().timeIntervalSince(rawCountStart)

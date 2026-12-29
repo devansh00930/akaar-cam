@@ -42,6 +42,9 @@ final class LUTStore: ObservableObject {
         reload()
     }
 
+    /// Turns log into a normal looking picture.
+    var natural: Look? { look(id: "clean.natural") }
+
     var defaultLook: Look? { look(id: "clean.natural") ?? builtIn.first }
 
     func look(id: String) -> Look? { looks.first { $0.id == id } }
@@ -173,7 +176,7 @@ final class LUTStore: ObservableObject {
         if let pack = look.pack {
             texture = packTexture(pack, offset: look.offset, device: device)
         } else if let cube = cube(for: look) {
-            texture = cubeTexture(cube, device: device)
+            texture = LUTStore.texture(size: cube.size, rgb: cube.rgb, device: device)
         } else {
             texture = nil
         }
@@ -181,7 +184,7 @@ final class LUTStore: ObservableObject {
         return texture
     }
 
-    private func makeTexture(size: Int, format: MTLPixelFormat, device: MTLDevice) -> MTLTexture? {
+    private static func makeTexture(size: Int, format: MTLPixelFormat, device: MTLDevice) -> MTLTexture? {
         let descriptor = MTLTextureDescriptor()
         descriptor.textureType = .type3D
         descriptor.pixelFormat = format
@@ -195,7 +198,7 @@ final class LUTStore: ObservableObject {
     private func packTexture(_ pack: String, offset: Int, device: MTLDevice) -> MTLTexture? {
         guard let n = packSize[pack], let data = packData[pack],
               offset + n * n * n * 4 <= data.count,
-              let texture = makeTexture(size: n, format: .rgb10a2Unorm, device: device) else { return nil }
+              let texture = LUTStore.makeTexture(size: n, format: .rgb10a2Unorm, device: device) else { return nil }
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             texture.replace(region: MTLRegionMake3D(0, 0, 0, n, n, n), mipmapLevel: 0, slice: 0,
@@ -204,14 +207,13 @@ final class LUTStore: ObservableObject {
         return texture
     }
 
-    private func cubeTexture(_ cube: CubeFile, device: MTLDevice) -> MTLTexture? {
-        let n = cube.size
+    static func texture(size n: Int, rgb: [Float], device: MTLDevice) -> MTLTexture? {
         guard let texture = makeTexture(size: n, format: .rgba16Float, device: device) else { return nil }
         var pixels = [Float16](repeating: 1, count: n * n * n * 4)
         for i in 0..<(n * n * n) {
-            pixels[i * 4] = Float16(cube.rgb[i * 3])
-            pixels[i * 4 + 1] = Float16(cube.rgb[i * 3 + 1])
-            pixels[i * 4 + 2] = Float16(cube.rgb[i * 3 + 2])
+            pixels[i * 4] = Float16(rgb[i * 3])
+            pixels[i * 4 + 1] = Float16(rgb[i * 3 + 1])
+            pixels[i * 4 + 2] = Float16(rgb[i * 3 + 2])
         }
         pixels.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }

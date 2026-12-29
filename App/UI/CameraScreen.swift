@@ -3,6 +3,7 @@ import UIKit
 
 enum Panel: String, CaseIterable, Identifiable {
     case lut = "LUT"
+    case edit = "Edit"
     case exposure = "Exposure"
     case whiteBalance = "WB"
     case focus = "Focus"
@@ -12,6 +13,7 @@ enum Panel: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .lut: return "camera.filters"
+        case .edit: return "slider.horizontal.3"
         case .exposure: return "plusminus.circle"
         case .whiteBalance: return "thermometer.medium"
         case .focus: return "scope"
@@ -73,6 +75,10 @@ struct CameraScreen: View {
         switch ProcessInfo.processInfo.environment["AKAAR_SCREEN"] {
         case "lut": panel = .lut
         case "exposure": panel = .exposure
+        case "edit":
+            panel = .edit
+            engine.setEdit(.saturation, 0.3)
+        case "simple": engine.setSimple(true)
         case "photo":
             engine.setMode(.photo)
             engine.fakeShot()
@@ -141,7 +147,7 @@ struct CameraScreen: View {
         switch engine.mode {
         case .photo:
             return (engine.photoSize == .full && engine.canShoot48 ? PhotoSize.full : .standard).rawValue
-                + (engine.photoRaw && engine.canShootRaw ? "  ProRAW" : "  HEIC")
+                + (engine.usesPhotoRaw ? "  ProRAW" : "  HEIC")
         case .video:
             return "\(engine.shownResolution.rawValue)  \(engine.fps) fps"
         case .slowMotion:
@@ -153,11 +159,12 @@ struct CameraScreen: View {
 
     /// What ends up in the file.
     private var savedAs: String {
+        if engine.simple { return "SIMPLE" }
         if engine.mode == .photo {
-            if engine.photoRaw && engine.canShootRaw { return "RAW" }
-            return engine.selectedLook == nil ? "" : "LUT"
+            if engine.usesPhotoRaw { return "RAW" }
+            return engine.hasLook ? "LUT" : ""
         }
-        return engine.saveLUTInVideo && engine.selectedLook != nil ? "LUT" : "LOG"
+        return engine.savesLook ? "LUT" : "LOG"
     }
 
     private var timeText: String {
@@ -253,6 +260,7 @@ struct CameraScreen: View {
                 Group {
                     switch panel {
                     case .lut: LUTPanel(engine: engine, luts: luts)
+                    case .edit: EditPanel(engine: engine)
                     case .exposure: ExposurePanel(engine: engine)
                     case .whiteBalance: WhiteBalancePanel(engine: engine)
                     case .focus: FocusPanel(engine: engine)
@@ -274,8 +282,10 @@ struct CameraScreen: View {
                 }
                 switch engine.mode {
                 case .video:
-                    toggleChip("RAW", isOn: engine.captureMode == .raw) {
-                        engine.setCaptureMode(engine.captureMode == .raw ? .standard : .raw)
+                    if !engine.simple {
+                        toggleChip("RAW", isOn: engine.captureMode == .raw) {
+                            engine.setCaptureMode(engine.captureMode == .raw ? .standard : .raw)
+                        }
                     }
                 case .photo:
                     if engine.canShoot48 {
@@ -283,7 +293,7 @@ struct CameraScreen: View {
                             engine.setPhotoSize(engine.photoSize == .full ? .standard : .full)
                         }
                     }
-                    if engine.canShootRaw {
+                    if engine.canShootRaw, !engine.simple {
                         toggleChip("RAW", isOn: engine.photoRaw) { engine.setPhotoRaw(!engine.photoRaw) }
                     }
                 case .slowMotion, .timeLapse:
@@ -316,15 +326,17 @@ struct CameraScreen: View {
             }
 
             HStack(spacing: 0) {
-                panelButton(.lut)
+                panelButton(.lut).disabled(engine.simple).opacity(engine.simple ? 0.3 : 1)
+                panelButton(.edit).disabled(engine.simple).opacity(engine.simple ? 0.3 : 1)
                 panelButton(.exposure)
                 RecordButton(isPhoto: engine.mode == .photo, isRecording: engine.isRecording, isSaving: engine.isSaving) {
                     engine.shutterPressed()
                 }
                 .disabled(!engine.isReady || engine.isSaving)
-                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 6)
                 panelButton(.whiteBalance)
                 panelButton(.focus)
+                simpleButton
             }
         }
         .padding(.top, 14)
@@ -368,6 +380,24 @@ struct CameraScreen: View {
             .background(isOn ? Color.red : Color.clear, in: Capsule())
             .overlay(Capsule().stroke(Color.white.opacity(0.4), lineWidth: 1))
             .accessibilityAddTraits(isOn ? .isSelected : [])
+    }
+
+    /// One tap for normal video: log, LUT, edits and RAW go off, and come back with the next tap.
+    private var simpleButton: some View {
+        Button {
+            engine.setSimple(!engine.simple)
+            if engine.simple, panel == .lut || panel == .edit { panel = nil }
+        } label: {
+            VStack(spacing: 4) {
+                Image(systemName: engine.simple ? "video.circle.fill" : "video.circle").font(.title3)
+                Text("Simple").font(.caption2)
+            }
+            .foregroundStyle(engine.simple ? Color.yellow : Color.white)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .contentShape(Rectangle())
+        }
+        .disabled(engine.isRecording || engine.isSaving)
+        .accessibilityAddTraits(engine.simple ? .isSelected : [])
     }
 
     private func panelButton(_ item: Panel) -> some View {

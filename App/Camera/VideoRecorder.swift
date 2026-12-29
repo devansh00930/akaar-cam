@@ -16,7 +16,7 @@ struct RecordingSettings {
     var height: Int
     var fps: Int
     var rotationAngle: CGFloat
-    var look: LookState
+    var savesLook: Bool      // false = flat log
     var timing = Timing.live
     var audioSettings: [String: Any]?
 
@@ -122,7 +122,8 @@ final class VideoRecorder {
         }
     }
 
-    func append(_ input: FrameSource, at time: CMTime) {
+    /// Changes to the LUT and edits during a take are recorded as they are seen.
+    func append(_ input: FrameSource, backdrop: Backdrop?, look: LookState, at time: CMTime) {
         guard !stopped, writer.status == .writing else { return }
         if startTime == nil {
             writer.startSession(atSourceTime: time)
@@ -166,7 +167,7 @@ final class VideoRecorder {
         lastPicked = time
         framesInFlight += 1
         pending.enter()
-        processor.record(input: input, output: output, look: settings.look) { [self] success in
+        processor.record(input: input, backdrop: backdrop, output: output, look: settings.savesLook ? look : LookState()) { [self] success in
             queue.async { [self] in
                 framesInFlight -= 1
                 if !success {

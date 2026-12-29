@@ -22,9 +22,11 @@ struct SettingsSheet: View {
                     }
                     Section {
                         Toggle("Lock exposure while recording", isOn: $engine.lockWhenRecording)
-                        Toggle("Save LUT in video", isOn: $engine.saveLUTInVideo)
+                        if !engine.simple { Toggle("Save LUT and edits in video", isOn: $engine.saveLUTInVideo) }
                     } footer: {
-                        Text("Save LUT off: the video is flat log and the LUT is only for viewing. On: the LUT is saved in the video.")
+                        if !engine.simple {
+                            Text("Off: the video is flat log, the LUT and edits are only for viewing. On: they are saved in the video.")
+                        }
                     }
                 }
                 Section {
@@ -52,7 +54,7 @@ extension SettingsSheet {
                     ForEach(PhotoSize.allCases) { Text($0.rawValue).tag($0) }
                 }
             }
-            if engine.canShootRaw {
+            if engine.canShootRaw, !engine.simple {
                 Toggle("ProRAW", isOn: Binding(get: { engine.photoRaw }, set: { engine.setPhotoRaw($0) }))
             }
             if engine.hasFlash { Toggle("Flash", isOn: $engine.flashOn) }
@@ -69,22 +71,26 @@ extension SettingsSheet {
     }
 
     @ViewBuilder private var videoSettings: some View {
+        if !engine.simple { captureSection }
+        Section {
+            resolutionPicker
+            Picker("Frame rate", selection: Binding(get: { engine.fps }, set: { engine.setFPS($0) })) {
+                ForEach(engine.availableFrameRates, id: \.self) { Text("\($0) fps").tag($0) }
+            }
+            stabilizationToggle.disabled(engine.usesRaw)
+            noiseToggle
+        } footer: {
+            Text("Noise reduction cleans grain in low light. Turn it off for the untouched picture.")
+        }
+    }
+
+    private var captureSection: some View {
         Section {
             Picker("Capture", selection: Binding(get: { engine.captureMode }, set: { engine.setCaptureMode($0) })) {
                 ForEach(CaptureMode.allCases) { Text($0.rawValue).tag($0) }
             }
         } footer: {
             Text("RAW: log made from sensor data, up to 30 fps, no stabilization, uses more battery. 12 MP records the whole sensor in 4:3. Standard: smoother, up to 60 fps.")
-        }
-        Section {
-            resolutionPicker
-            Picker("Frame rate", selection: Binding(get: { engine.fps }, set: { engine.setFPS($0) })) {
-                ForEach(engine.availableFrameRates, id: \.self) { Text("\($0) fps").tag($0) }
-            }
-            stabilizationToggle.disabled(engine.captureMode == .raw)
-            noiseToggle
-        } footer: {
-            Text("Noise reduction cleans grain in low light. Turn it off for the untouched picture.")
         }
     }
 

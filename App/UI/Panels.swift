@@ -270,7 +270,7 @@ struct PanelSlider: View {
 
     var body: some View {
         HStack {
-            Text(title).frame(width: 64, alignment: .leading)
+            Text(title).frame(width: 72, alignment: .leading)
             Slider(value: $value, in: range).tint(.yellow)
             Text(text).monospacedDigit().frame(width: 52, alignment: .trailing)
         }

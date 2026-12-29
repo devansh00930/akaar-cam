@@ -68,7 +68,7 @@ struct PreviewView: UIViewRepresentable {
                   let frame = engine.latestFrame(),
                   let pass = view.currentRenderPassDescriptor,
                   let drawable = view.currentDrawable else { return }
-            processor.preview(input: frame.source, look: frame.look, aids: frame.aids,
+            processor.preview(input: frame.source, backdrop: frame.backdrop, look: frame.look, aids: frame.aids,
                               pass: pass, drawable: drawable)
         }
     }

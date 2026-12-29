@@ -12,6 +12,10 @@ struct FrameUniforms {
     var peaking: Float = 0
     var bt601: Float = 0
     var plain: Float = 0
+    var sharpen: Float = 0
+    var vignette: Float = 0
+    var blur: Float = 0
+    var maskTurn: Float = 0
 }
 
 /// A picture on its way through the app.
@@ -33,6 +37,9 @@ struct PreviewAids {
 struct LookState {
     var lut: MTLTexture?
     var strength: Float = 1
+    var sharpen: Float = 0
+    var vignette: Float = 0
+    var blur: Float = 0         // background blur, needs a Backdrop
 }
 
 enum ProcessorError: LocalizedError {
@@ -62,6 +69,7 @@ final class FrameProcessor {
     private let previewLogPipeline: MTLRenderPipelineState
     private let previewNormalPipeline: MTLRenderPipelineState
     private let blankLUT: MTLTexture
+    private let blankPicture: MTLTexture
     private let previewCache: CVMetalTextureCache
     private let inputCache: CVMetalTextureCache
     private let outputCache: CVMetalTextureCache
@@ -109,13 +117,20 @@ final class FrameProcessor {
         blank.height = 2
         blank.depth = 2
         blank.usage = .shaderRead
+        let dot = MTLTextureDescriptor()
+        dot.pixelFormat = .r8Unorm
+        dot.width = 1
+        dot.height = 1
+        dot.usage = .shaderRead
         guard let blankTexture = device.makeTexture(descriptor: blank),
+              let dotTexture = device.makeTexture(descriptor: dot),
               let c1 = FrameProcessor.makeCache(device, writable: false),
               let c2 = FrameProcessor.makeCache(device, writable: false),
               let c3 = FrameProcessor.makeCache(device, writable: true) else {
             throw ProcessorError.noMetal
         }
         blankLUT = blankTexture
+        blankPicture = dotTexture
         previewCache = c1
         inputCache = c2
         outputCache = c3
@@ -126,8 +141,8 @@ final class FrameProcessor {
         return try device.makeComputePipelineState(function: function)
     }
 
-    func inputPlane(_ index: Int, of buffer: CVPixelBuffer) -> CVMetalTexture? {
-        plane(index, of: buffer, cache: inputCache)
+    func inputPlane(_ index: Int, of buffer: CVPixelBuffer, eightBit: Bool = false) -> CVMetalTexture? {
+        plane(index, of: buffer, cache: inputCache, eightBit: eightBit)
     }
 
     private static func makeCache(_ device: MTLDevice, writable: Bool) -> CVMetalTextureCache? {
@@ -153,7 +168,7 @@ final class FrameProcessor {
         return texture
     }
 
-    private func uniforms(for look: LookState, aids: PreviewAids = PreviewAids()) -> FrameUniforms {
+    private func uniforms(for look: LookState, backdrop: Backdrop?, aids: PreviewAids = PreviewAids()) -> FrameUniforms {
         var u = FrameUniforms()
         u.useLUT = look.lut == nil ? 0 : 1
         u.strength = look.strength
@@ -162,6 +177,12 @@ final class FrameProcessor {
         u.zebra = aids.zebra
         u.peaking = aids.peaking ? 1 : 0
         u.plain = aids.plain ? 1 : 0
+        u.sharpen = look.sharpen
+        u.vignette = look.vignette
+        if look.blur > 0, let backdrop {
+            u.blur = backdrop.strength
+            u.maskTurn = Float(backdrop.turn)
+        }
         return u
     }
 
@@ -178,7 +199,7 @@ final class FrameProcessor {
     }
 
     /// Converts one frame into `output`. `completion` runs when the GPU is done.
-    func record(input: FrameSource, output: CVPixelBuffer, look: LookState,
+    func record(input: FrameSource, backdrop: Backdrop?, output: CVPixelBuffer, look: LookState,
                 completion: @escaping (Bool) -> Void) {
         guard let yOut = plane(0, of: output, cache: outputCache),
               let cOut = plane(1, of: output, cache: outputCache),
@@ -188,7 +209,7 @@ final class FrameProcessor {
             completion(false)
             return
         }
-        var u = uniforms(for: look)
+        var u = uniforms(for: look, backdrop: backdrop)
         var inputs: [CVMetalTexture] = []
         let pipeline: MTLComputePipelineState
         switch input {
@@ -219,13 +240,15 @@ final class FrameProcessor {
         encoder.setTexture(CVMetalTextureGetTexture(yOut), index: 2)
         encoder.setTexture(cOutTexture, index: 3)
         encoder.setTexture(look.lut ?? blankLUT, index: 4)
+        encoder.setTexture(backdrop?.picture ?? blankPicture, index: 5)
+        encoder.setTexture(backdrop?.mask ?? blankPicture, index: 6)
         encoder.setBytes(&u, length: MemoryLayout<FrameUniforms>.stride, index: 0)
         dispatch(encoder, pipeline, width: cOutTexture.width, height: cOutTexture.height)
         encoder.endEncoding()
 
         commands.addCompletedHandler { [inputs] buffer in
             // Keep the buffers and their textures alive until the GPU is done.
-            withExtendedLifetime((input, output, inputs, yOut, cOut)) {
+            withExtendedLifetime((input, output, inputs, yOut, cOut, backdrop)) {
                 completion(buffer.status == .completed)
             }
         }
@@ -292,11 +315,11 @@ final class FrameProcessor {
     }
 
     /// Draws a frame to the screen.
-    func preview(input: FrameSource, look: LookState, aids: PreviewAids,
+    func preview(input: FrameSource, backdrop: Backdrop?, look: LookState, aids: PreviewAids,
                  pass: MTLRenderPassDescriptor, drawable: MTLDrawable) {
         guard let commands = commandQueue.makeCommandBuffer(),
               let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
-        var u = uniforms(for: look, aids: aids)
+        var u = uniforms(for: look, backdrop: backdrop, aids: aids)
         var inputs: [CVMetalTexture] = []
         switch input {
         case .video(_, let clean?):
@@ -323,11 +346,13 @@ final class FrameProcessor {
             }
         }
         encoder.setFragmentTexture(look.lut ?? blankLUT, index: 2)
+        encoder.setFragmentTexture(backdrop?.picture ?? blankPicture, index: 3)
+        encoder.setFragmentTexture(backdrop?.mask ?? blankPicture, index: 4)
         encoder.setFragmentBytes(&u, length: MemoryLayout<FrameUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         commands.addCompletedHandler { [inputs] _ in
-            withExtendedLifetime((input, inputs)) {}
+            withExtendedLifetime((input, inputs, backdrop)) {}
         }
         commands.present(drawable)
         commands.commit()
