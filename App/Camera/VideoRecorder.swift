@@ -46,6 +46,19 @@ final class VideoRecorder {
     private var lastOutput: CVPixelBuffer?
     private var lastPicked: CMTime?
     private(set) var droppedFrames = 0
+    private(set) var writtenFrames = 0
+    /// Where frames got lost, for the report.
+    private(set) var lost: [String: Int] = [:]
+
+    private func lose(_ count: Int = 1, _ place: String) {
+        droppedFrames += count
+        lost[place, default: 0] += count
+    }
+
+    /// The camera itself had to skip a frame.
+    func cameraSkipped() {
+        if startTime != nil, !stopped { lose("camera") }
+    }
 
     var url: URL { writer.outputURL }
 
@@ -146,14 +159,14 @@ final class VideoRecorder {
             slot = queuedSlot + 1
             clipTime = gridTime(slot, from: start)
         }
-        guard framesInFlight < 6, let pool = adaptor.pixelBufferPool else {
-            droppedFrames += 1
+        guard framesInFlight < 8, let pool = adaptor.pixelBufferPool else {
+            lose("graphics")
             return
         }
         var created: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &created)
         guard let output = created else {
-            droppedFrames += 1
+            lose("memory")
             return
         }
         CVBufferSetAttachment(output, kCVImageBufferColorPrimariesKey,
@@ -171,7 +184,7 @@ final class VideoRecorder {
             queue.async { [self] in
                 framesInFlight -= 1
                 if !success {
-                    droppedFrames += 1
+                    lose("graphics")
                 } else if case .even = settings.timing {
                     writeEven(output, slot: slot, start: start)
                 } else {
@@ -189,7 +202,7 @@ final class VideoRecorder {
     /// Fills short gaps by repeating the last picture, so the clip keeps a constant frame rate.
     private func writeEven(_ output: CVPixelBuffer, slot: Int, start: CMTime) {
         if let previous = lastOutput, lastSlot >= 0, slot > lastSlot + 1 {
-            droppedFrames += slot - lastSlot - 1
+            lose(slot - lastSlot - 1, "raw")
             for missing in (lastSlot + 1)..<slot where slot - missing <= settings.fps {
                 write(previous, at: gridTime(missing, from: start))
             }
@@ -203,8 +216,9 @@ final class VideoRecorder {
         if writer.status == .writing, videoInput.isReadyForMoreMediaData,
            adaptor.append(output, withPresentationTime: time) {
             lastTime = time
+            writtenFrames += 1
         } else {
-            droppedFrames += 1
+            lose("encoder")
         }
     }
 

@@ -30,11 +30,16 @@ struct LUTPanel: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    chip(name: engine.mode == .photo ? "None" : "Log", image: thumbnails["log"], selected: engine.selectedLook == nil) {
-                        engine.select(nil)
+                    if engine.mode == .photo {
+                        chip(name: "None", image: thumbnails["none"], selected: engine.selectedLook == nil && !engine.photoLog) {
+                            engine.select(nil)
+                        }
+                        chip(name: "Log", image: thumbnails["log"], selected: engine.photoLog) { engine.setPhotoLog(true) }
+                    } else {
+                        chip(name: "Log", image: thumbnails["log"], selected: engine.selectedLook == nil) { engine.select(nil) }
                     }
                     ForEach(visibleLooks) { look in
-                        chip(name: look.name, image: thumbnails[look.id], selected: engine.selectedLook == look) {
+                        chip(name: look.name, image: thumbnails[look.id], selected: isSelected(look)) {
                             engine.select(look)
                         }
                         .overlay(alignment: .topTrailing) { heart(look) }
@@ -60,7 +65,7 @@ struct LUTPanel: View {
                 .padding(.vertical, 2)
             }
 
-            if engine.selectedLook != nil {
+            if engine.selectedLook != nil, !engine.usesPhotoLog {
                 PanelSlider(title: "Strength", value: Binding(get: { engine.strength }, set: { engine.setStrength($0) }),
                             range: 0...1, text: "\(Int((engine.strength * 100).rounded()))%")
             }
@@ -85,6 +90,8 @@ struct LUTPanel: View {
         }
     }
 
+    private func isSelected(_ look: Look) -> Bool { engine.selectedLook == look && !engine.usesPhotoLog }
+
     private var startCategory: String {
         if let look = engine.selectedLook, !luts.isFavorite(look) { return look.category }
         return luts.categories.first ?? ""
@@ -93,7 +100,7 @@ struct LUTPanel: View {
     /// On the selected LUT it is a button, on other favorites only a mark.
     @ViewBuilder private func heart(_ look: Look) -> some View {
         let isFavorite = luts.isFavorite(look)
-        if engine.selectedLook == look {
+        if isSelected(look) {
             Button { luts.toggleFavorite(look) } label: {
                 Image(systemName: isFavorite ? "heart.fill" : "heart")
                     .font(.system(size: 14, weight: .bold))

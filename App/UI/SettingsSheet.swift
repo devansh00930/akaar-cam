@@ -31,6 +31,9 @@ struct SettingsSheet: View {
                 }
                 Section {
                     NavigationLink("LUT credits") { CreditsView() }
+                    ShareLink("Send problem report", items: Diagnostics.shared.files)
+                } footer: {
+                    Text("The report says what the camera did last. It has no photos or videos.")
                 }
             }
             .navigationTitle("Settings")
@@ -57,10 +60,13 @@ extension SettingsSheet {
             if engine.canShootRaw, !engine.simple {
                 Toggle("ProRAW", isOn: Binding(get: { engine.photoRaw }, set: { engine.setPhotoRaw($0) }))
             }
+            if !engine.simple {
+                Toggle("Log photo", isOn: Binding(get: { engine.photoLog }, set: { engine.setPhotoLog($0) }))
+            }
             if engine.hasFlash { Toggle("Flash", isOn: $engine.flashOn) }
             timerPicker
         } footer: {
-            Text("48 MP works on the 1x camera. ProRAW is saved without a LUT.")
+            Text("48 MP works on the 1x camera. ProRAW is saved without a LUT. Log photo: flat 10-bit picture made from ProRAW, for grading.")
         }
     }
 

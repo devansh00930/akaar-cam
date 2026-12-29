@@ -8,7 +8,8 @@ struct CalmUniforms {
     var noiseHigh = SIMD4<Float>(repeating: 0.004)
     var blend: Float = 0
     var smoothing: Float = 0
-    var unused = SIMD2<Float>(0, 0)
+    var wide: Float = 0
+    var unused: Float = 0
 }
 
 /// Brightness and colour planes after noise reduction, still HLG.
@@ -93,7 +94,7 @@ final class NoiseReducer {
             // Keep the camera buffer alive until the GPU is done.
             withExtendedLifetime((buffer, yIn, cIn)) {}
         }
-        commands.commit()
+        processor.commit(commands)
         frames += 1
         return out
     }
@@ -117,7 +118,7 @@ final class NoiseReducer {
         encoder.setBytes(&u, length: MemoryLayout<CalmUniforms>.stride, index: 0)
         processor.dispatch(encoder, calmLog, width: out.width / 2, height: out.height / 2)
         encoder.endEncoding()
-        commands.commit()
+        processor.commit(commands)
         frames += 1
         return out
     }
@@ -138,8 +139,9 @@ final class NoiseReducer {
         var u = CalmUniforms()
         u.noiseLow = SIMD4(curve[0], curve[1], curve[2], curve[3])
         u.noiseHigh = SIMD4(curve[4], curve[5], curve[6], curve[7])
-        u.blend = frames == 0 ? 0 : 0.7
-        u.smoothing = learned == 0 ? 0 : 0.6
+        u.blend = frames == 0 ? 0 : 0.8
+        u.smoothing = learned == 0 ? 0 : 0.9
+        u.wide = 1
         return u
     }
 

@@ -184,6 +184,18 @@ final class LUTStore: ObservableObject {
         return texture
     }
 
+    private static var flatTexture: MTLTexture?
+
+    /// A LUT that changes nothing.
+    static func flat(device: MTLDevice) -> MTLTexture? {
+        if flatTexture == nil {
+            var rgb: [Float] = []
+            for b in 0..<2 { for g in 0..<2 { for r in 0..<2 { rgb += [Float(r), Float(g), Float(b)] } } }
+            flatTexture = texture(size: 2, rgb: rgb, device: device)
+        }
+        return flatTexture
+    }
+
     private static func makeTexture(size: Int, format: MTLPixelFormat, device: MTLDevice) -> MTLTexture? {
         let descriptor = MTLTextureDescriptor()
         descriptor.textureType = .type3D

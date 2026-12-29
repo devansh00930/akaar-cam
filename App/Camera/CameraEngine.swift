@@ -30,6 +30,8 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published private(set) var mode = CameraMode.video
     @Published private(set) var photoSize: PhotoSize
     @Published private(set) var photoRaw: Bool
+    @Published private(set) var photoLog: Bool           // photos are saved as flat log
+    @Published private(set) var isCheckingRaw = false
     @Published private(set) var canShoot48 = false
     @Published private(set) var canShootRaw = false
     @Published private(set) var hasFlash = false
@@ -104,7 +106,6 @@ final class CameraEngine: NSObject, ObservableObject {
     private var bakeAgain = false                          // main
     private let bakeQueue = DispatchQueue(label: "akaar.bake", qos: .userInitiated)
     private var backdropMaker: BackdropMaker?              // dataQueue
-    private var frameRate = 30                             // dataQueue
     private var lastGood: Setup?                           // main
     private var fullPhotoSize = CMVideoDimensions(width: 4032, height: 3024)      // main
     private var normalPhotoSize = CMVideoDimensions(width: 4032, height: 3024)    // main
@@ -117,6 +118,8 @@ final class CameraEngine: NSObject, ObservableObject {
     private var rawStep = 0                                // sessionQueue, see configureRaw
     private var rawGood = 0                                // sessionQueue
     private var rawLastGood = Date()                       // sessionQueue
+    private var rawProbe: (start: Date, count: Int)?       // sessionQueue
+    private var rawProbed = false                          // sessionQueue
     private var rawError = "no picture from the camera"    // sessionQueue
     private var rawTarget = 2                              // sessionQueue
     private var rawFailures = 0                            // sessionQueue
@@ -161,6 +164,7 @@ final class CameraEngine: NSObject, ObservableObject {
         lockWhenRecording = defaults.object(forKey: "lockWhenRecording") as? Bool ?? true
         photoSize = PhotoSize(rawValue: defaults.string(forKey: "photoSize") ?? "") ?? .standard
         photoRaw = defaults.bool(forKey: "photoRaw")
+        photoLog = defaults.bool(forKey: "photoLog")
         showReelsGuide = defaults.bool(forKey: "showReelsGuide")
         let savedSlow = defaults.integer(forKey: "slowRate")
         slowRate = slowMotionRates.contains(savedSlow) ? savedSlow : 120
@@ -175,7 +179,8 @@ final class CameraEngine: NSObject, ObservableObject {
             setupError = error.localizedDescription
         }
         super.init()
-        message = setupError
+        message = setupError ?? (Diagnostics.shared.crashedLastTime
+            ? "Akaar Cam closed by itself last time. You can send the report: Settings > Send problem report." : nil)
         backLens = lens
         reduceNoise = noiseReduction
         rawStep = min(max(defaults.integer(forKey: "rawStep"), 0), CameraEngine.lastRawStep)
@@ -315,14 +320,27 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     /// ProRAW is a developer format, so Simple does not use it.
-    var usesPhotoRaw: Bool { photoRaw && canShootRaw && !simple }
+    var usesPhotoRaw: Bool { photoRaw && canShootRaw && !usesPhotoLog && !simple }
+
+    var usesPhotoLog: Bool { mode == .photo && photoLog && !simple }
+
+    func setPhotoLog(_ value: Bool) {
+        photoLog = value
+        UserDefaults.standard.set(value, forKey: "photoLog")
+        updateLook()
+    }
 
     func setSimple(_ value: Bool) {
         guard !isRecording, !isSaving, value != simple else { return }
         let before = usesRaw
         simple = value
         UserDefaults.standard.set(value, forKey: "simple")
-        if usesRaw, fps > 30 { fps = 30 }
+        // RAW stays off afterwards, it is the heaviest mode and is switched on by hand.
+        if captureMode == .raw {
+            captureMode = .standard
+            UserDefaults.standard.set(CaptureMode.standard.rawValue, forKey: "captureMode")
+        }
+        Diagnostics.shared.note("simple \(value)")
         updateLook()
         if usesRaw != before {
             updateLenses()
@@ -460,11 +478,16 @@ final class CameraEngine: NSObject, ObservableObject {
                 rawWanted = raw
                 rawIDs = []
                 setRawFeed(raw)
-                let device = raw
-                    ? try configureRaw(lens: lens, resolution: resolution, fps: fps)
-                    : mode == .photo ? try configurePhoto(lens: lens)
-                    : try configure(lens: lens, resolution: resolution, fps: fps, stabilization: stabilization)
-                if !session.isRunning { session.startRunning() }
+                Diagnostics.shared.note("setup \(mode.rawValue) \(raw ? "RAW step \(rawStep)" : "") \(lens.rawValue) \(resolution.rawValue) \(fps)")
+                rawProbe = nil
+                rawProbed = false
+                rawTarget = 2
+                let device = try guarded {
+                    raw ? try configureRaw(lens: lens, resolution: resolution, fps: fps)
+                        : mode == .photo ? try configurePhoto(lens: lens)
+                        : try configure(lens: lens, resolution: resolution, fps: fps, stabilization: stabilization)
+                }
+                if !session.isRunning { try guarded { session.startRunning() } }
                 rawLastGood = Date()
                 DispatchQueue.main.async {
                     guard count == self.setupCount else { return }     // the user already picked something else
@@ -475,6 +498,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 DispatchQueue.main.async { self.leaveRaw(CameraError.noRaw(name).localizedDescription) }
             } catch {
                 let text = error.localizedDescription
+                Diagnostics.shared.note("setup failed: \(text)")
                 DispatchQueue.main.async {
                     guard count == self.setupCount else { return }
                     self.setupFailed(text)
@@ -646,7 +670,12 @@ final class CameraEngine: NSObject, ObservableObject {
                 settings.isShutterSoundSuppressionEnabled = true
             }
             rawIDs.insert(settings.uniqueID)
-            photoOutput.capturePhoto(with: settings, delegate: self)
+            do {
+                try guarded { photoOutput.capturePhoto(with: settings, delegate: self) }
+            } catch {
+                rawError = error.localizedDescription
+                return nextRawStep()
+            }
         }
     }
 
@@ -656,6 +685,7 @@ final class CameraEngine: NSObject, ObservableObject {
             rawFailures = 0
             rawGood += 1
             rawLastGood = Date()
+            measureRaw()
             if rawGood == 30 { UserDefaults.standard.set(rawStep, forKey: "rawStep") }
             requestRaw()
             return
@@ -667,10 +697,44 @@ final class CameraEngine: NSObject, ObservableObject {
         sessionQueue.asyncAfter(deadline: .now() + 0.3) { self.requestRaw() }
     }
 
+    /// RAW runs at full speed for three seconds, to see which frame rate this phone can hold.
+    private func measureRaw() {
+        if !rawProbed, rawProbe == nil, rawGood >= 6 {
+            rawProbe = (Date(), 0)
+            rawTarget = 5
+            return
+        }
+        guard var probe = rawProbe else { return }
+        probe.count += 1
+        rawProbe = probe
+        let seconds = Date().timeIntervalSince(probe.start)
+        guard seconds > 3 else { return }
+        rawProbe = nil
+        rawProbed = true
+        rawTarget = 2
+        let rate = Double(probe.count) / seconds
+        Diagnostics.shared.note(String(format: "RAW speed %.1f fps, step %d", rate, rawStep))
+        DispatchQueue.main.async { self.rawMeasured(rate) }
+    }
+
+    private func rawMeasured(_ rate: Double) {
+        isCheckingRaw = false
+        guard usesRaw else { return }
+        guard let best = [30, 25, 24].first(where: { Double($0) <= rate * 1.04 }) else {
+            leaveRaw("RAW reaches only \(Int(rate)) fps on this phone, so the video would stutter. Switched to Standard, which also records log.")
+            return
+        }
+        if fps > best {
+            message = "RAW runs at \(best) fps on this phone."
+            setFPS(best)
+        }
+    }
+
     /// Tries the next safer setup, or gives up with the real reason.
     private func nextRawStep() {
         rawRunning = false
         rawWanted = false
+        Diagnostics.shared.note("RAW step \(rawStep) failed: \(rawError)")
         if rawStep < CameraEngine.lastRawStep {
             rawStep += 1
             DispatchQueue.main.async {
@@ -714,6 +778,7 @@ final class CameraEngine: NSObject, ObservableObject {
         guard captureMode == .raw else { return }
         stopRecording()
         captureMode = .standard
+        isCheckingRaw = false
         UserDefaults.standard.set(CaptureMode.standard.rawValue, forKey: "captureMode")
         message = text
         updateLenses()
@@ -814,11 +879,10 @@ final class CameraEngine: NSObject, ObservableObject {
         backdrop = nil
         lock.unlock()
         lastGood = currentSetup
-        let rate = cameraRate
+        isCheckingRaw = usesRaw
         dataQueue.async { [self] in
             reducer?.reset()
             backdropMaker?.reset()
-            frameRate = rate
         }
         zoom = 1
         // A new lens starts in auto.
@@ -1021,6 +1085,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     func select(_ look: Look?) {
         selectedLook = look
+        if photoLog { setPhotoLog(false) }
         UserDefaults.standard.set(look?.id ?? "none", forKey: "look")
         updateLook()
     }
@@ -1049,7 +1114,7 @@ final class CameraEngine: NSObject, ObservableObject {
     var canBlur: Bool { !usesRaw && mode != .slowMotion }
 
     /// There is a LUT or an edit on screen.
-    var hasLook: Bool { !simple && (selectedLook != nil || !edits.isEmpty) }
+    var hasLook: Bool { !simple && !usesPhotoLog && (selectedLook != nil || !edits.isEmpty) }
 
     /// The video file gets what is on screen. Off = flat log.
     var savesLook: Bool { simple || (saveLUTInVideo && hasLook) }
@@ -1090,7 +1155,7 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     private var recipe: Recipe? {
-        guard !simple else { return nil }
+        guard !simple, !usesPhotoLog else { return nil }
         let isPhoto = mode == .photo
         guard edits.changesColor || (isPhoto && selectedLook != nil && strength < 1)
                 || (isPhoto && selectedLook == nil && !edits.isEmpty) else { return nil }
@@ -1100,7 +1165,10 @@ final class CameraEngine: NSObject, ObservableObject {
 
     private func updateLook() {
         var state = LookState()
-        if simple {
+        if usesPhotoLog {
+            // An empty LUT: the preview shows flat log.
+            state.lut = processor.flatMap { LUTStore.flat(device: $0.device) }
+        } else if simple {
             // Photos are normal pictures already. Video becomes one with the Natural LUT.
             if let processor, mode != .photo, let natural = luts.natural {
                 state.lut = luts.texture(for: natural, device: processor.device)
@@ -1191,9 +1259,10 @@ final class CameraEngine: NSObject, ObservableObject {
 
     /// Makes a small picture of the current scene with each LUT applied.
     func makeThumbnails(for looks: [Look], completion: @escaping ([String: CGImage]) -> Void) {
+        let natural = luts.natural.flatMap { luts.table(for: $0) }
         let jobs = looks.compactMap { look in luts.table(for: look).map { (look.id, $0) } }
         sampleScene { scene in
-            var images: [String: CGImage] = ["log": scene.image(with: nil)].compactMapValues { $0 }
+            var images: [String: CGImage] = ["log": scene.image(with: nil), "none": scene.image(with: natural)].compactMapValues { $0 }
             for (id, table) in jobs { images[id] = scene.image(with: table) }
             DispatchQueue.main.async { completion(images) }
         }
@@ -1207,7 +1276,7 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     private func startRecording() {
-        guard isReady, !isSaving, let processor else { return }
+        guard isReady, !isSaving, !isCheckingRaw, let processor else { return }
         guard CameraEngine.freeBytes() > 500_000_000 else {
             message = "Not enough free space to record."
             return
@@ -1292,9 +1361,11 @@ final class CameraEngine: NSObject, ObservableObject {
             recorder = nil
             finished.finish { result in
                 let dropped = finished.droppedFrames
+                let places = finished.lost.sorted { $0.value > $1.value }.map { "\($0.key) \($0.value)" }.joined(separator: ", ")
+                Diagnostics.shared.note("clip: \(finished.writtenFrames) frames, missed \(dropped) (\(places)), heat \(ProcessInfo.processInfo.thermalState.rawValue)")
                 switch result {
                 case .success(let url):
-                    self.saveToPhotos(url, dropped: dropped)
+                    self.saveToPhotos(url, dropped: dropped, places: places)
                 case .failure(let error):
                     let text = error.localizedDescription
                     DispatchQueue.main.async { self.saveEnded(text) }
@@ -1307,7 +1378,7 @@ final class CameraEngine: NSObject, ObservableObject {
     private func keepShotImage() {
         shotImage = nil
         let recipe = self.recipe
-        let table = (simple ? luts.natural : selectedLook).flatMap { luts.table(for: $0) }
+        let table = usesPhotoLog ? nil : (simple ? luts.natural : selectedLook).flatMap { luts.table(for: $0) }
         sampleScene { scene in
             let image = scene.image(with: recipe?.table() ?? table)
             DispatchQueue.main.async { self.shotImage = image }
@@ -1321,7 +1392,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     func forgetLastShot() { lastShot = nil }
 
-    private func saveToPhotos(_ url: URL, dropped: Int) {
+    private func saveToPhotos(_ url: URL, dropped: Int, places: String) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
@@ -1342,7 +1413,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 if !success {
                     text = "Could not save to Photos. The clip is in Files > On My iPhone > Akaar Cam."
                 } else if dropped > 5 {
-                    text = "Saved, but the phone missed \(dropped) frames. Try a lower frame rate or resolution."
+                    text = "Saved, but \(dropped) frames were missed (\(places)). Let the phone cool down or try 1080p."
                 }
                 DispatchQueue.main.async { self.saveEnded(text) }
             })
@@ -1380,7 +1451,7 @@ final class CameraEngine: NSObject, ObservableObject {
         guard mode == .photo, isReady, !isSaving else { return }
         keepShotImage()
         isSaving = true
-        let raw = usesPhotoRaw ? photoFormat : 0
+        let raw = usesPhotoRaw || (usesPhotoLog && canShootRaw) ? photoFormat : 0
         let size = photoSize == .full && canShoot48 ? fullPhotoSize : normalPhotoSize
         let angle = rotation?.videoRotationAngleForHorizonLevelCapture ?? 90
         let flash = flashOn && hasFlash
@@ -1404,7 +1475,12 @@ final class CameraEngine: NSObject, ObservableObject {
             stillLock.lock()
             stills.insert(settings.uniqueID)
             stillLock.unlock()
-            photoOutput.capturePhoto(with: settings, delegate: self)
+            do {
+                try guarded { photoOutput.capturePhoto(with: settings, delegate: self) }
+            } catch {
+                let text = error.localizedDescription
+                DispatchQueue.main.async { self.saveEnded(text) }
+            }
         }
     }
 
@@ -1422,6 +1498,16 @@ final class CameraEngine: NSObject, ObservableObject {
         }
         let isRaw = photo.isRawPhoto
         DispatchQueue.main.async { [self] in
+            if usesPhotoLog {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    // ProRAW gives real log. Without it the normal photo is flattened.
+                    let flat = isRaw ? LogPhoto.make(from: data)
+                        : PhotoGrader.grade(data, table: Edits().combined(with: nil, strength: 1), strength: 1)
+                    self.savePhoto(flat ?? data, lutFailed: false)
+                    if flat == nil { DispatchQueue.main.async { self.message = "Log did not work. The original photo was saved." } }
+                }
+                return
+            }
             // ProRAW stays untouched. A normal photo gets the LUT that is on screen.
             let recipe = isRaw ? nil : self.recipe
             let table = isRaw || simple ? nil : selectedLook.flatMap { luts.table(for: $0) }
@@ -1583,6 +1669,10 @@ final class CameraEngine: NSObject, ObservableObject {
 // MARK: - Frames from the camera and microphone
 
 extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
+    func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if output === videoOutput { recorder?.cameraSkipped() }
+    }
+
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         if output === videoOutput {
@@ -1595,7 +1685,8 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
             let source: FrameSource
             switch CVPixelBufferGetPixelFormatType(buffer) {
             case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
-                source = .video(buffer, reduceNoise ? reducer?.clean(buffer) : nil)
+                let calm = reduceNoise && processor?.isBehind == false
+                source = .video(buffer, calm ? reducer?.clean(buffer) : nil)
             case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: source = .normal(buffer)
             default: return
             }
@@ -1607,8 +1698,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
                     clean = planes
                     eightBit = false
                 }
-                behind = backdropMaker?.make(from: buffer, clean: clean, eightBit: eightBit, amount: blur,
-                                             angle: angle, rate: frameRate)
+                behind = backdropMaker?.make(from: buffer, clean: clean, eightBit: eightBit, amount: blur, angle: angle)
             }
             lock.lock()
             frame = source
@@ -1646,7 +1736,7 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
                 return
             }
             rawEmpty = 0
-            let picture = (reduceNoise ? reducer?.clean(developed.texture) : nil) ?? developed.texture
+            let picture = (reduceNoise && processor?.isBehind == false ? reducer?.clean(developed.texture) : nil) ?? developed.texture
             lock.lock()
             frame = .log(picture)
             backdrop = nil

@@ -22,6 +22,9 @@ jobs:
           mkdir -p build/test && cp tools/tests/person_test.swift build/test/main.swift
           swiftc -O build/test/main.swift App/Render/PersonMask.swift App/Render/PhotoGrader.swift App/LUT/Thumbnails.swift App/LUT/Edits.swift -o build/test/person
           ./build/test/person || true
+          gunzip -c tools/tests/patches.dng.gz > build/test/patches.dng; mkdir -p build/logtest; cp tools/tests/log_test.swift build/logtest/main.swift
+          swiftc -O build/logtest/main.swift App/Render/LogPhoto.swift App/Render/PhotoGrader.swift App/LUT/Thumbnails.swift -o build/test/log
+          ./build/test/log || true
           for n in blur vignette edits; do [ -f build/test/person_$n.jpg ] && { echo "SHOT p_$n BEGIN"; base64 -i build/test/person_$n.jpg | fold -w 200 | sed 's/^/IMG:/'; echo "SHOT p_$n END"; }; done; true
       - name: Build for the simulator
         run: |
@@ -40,7 +43,7 @@ jobs:
           xcrun simctl install "$ID" "$APP"
           for s in camera microphone photos-add; do xcrun simctl privacy "$ID" grant $s com.devansh.akaarcam || true; done
           shot() { xcrun simctl io "$ID" screenshot "$1.png" > /dev/null 2>&1; sips -Z 1000 -s format jpeg -s formatOptions 60 "$1.png" --out "$1.jpg" > /dev/null; echo "SHOT $1 BEGIN"; base64 -i "$1.jpg" | fold -w 200 | sed 's/^/IMG:/'; echo "SHOT $1 END"; }
-          for screen in none edit simple photo settings; do
+          for screen in none edit simple logphoto settings; do
             SIMCTL_CHILD_AKAAR_SCREEN=$screen xcrun simctl launch --terminate-running-process "$ID" com.devansh.akaarcam
             sleep 7
             xcrun simctl spawn "$ID" launchctl list | grep akaarcam && echo "ALIVE $screen" || echo "CRASHED $screen"

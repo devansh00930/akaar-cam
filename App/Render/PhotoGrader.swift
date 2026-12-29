@@ -127,7 +127,7 @@ enum PhotoGrader {
 
     /// Keeps camera details, date and place. Apple's private notes describe the HDR layer of the
     /// original photo. That layer is gone after grading, and Photos shows a black picture if the notes stay.
-    private static func cleaned(_ all: [String: Any]) -> [String: Any] {
+    static func cleaned(_ all: [String: Any]) -> [String: Any] {
         var kept: [String: Any] = [:]
         for key in [kCGImagePropertyExifDictionary, kCGImagePropertyTIFFDictionary, kCGImagePropertyGPSDictionary] {
             kept[key as String] = all[key as String]

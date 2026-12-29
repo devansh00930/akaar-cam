@@ -74,6 +74,32 @@ final class FrameProcessor {
     private let inputCache: CVMetalTextureCache
     private let outputCache: CVMetalTextureCache
 
+    private let countLock = NSLock()
+    private var waiting = 0
+
+    /// GPU jobs that are not finished yet.
+    var unfinished: Int {
+        countLock.lock()
+        defer { countLock.unlock() }
+        return waiting
+    }
+
+    /// The GPU is more than two frames behind: extras like noise reduction are skipped until it has caught up.
+    var isBehind: Bool { unfinished > 7 }
+
+    func commit(_ commands: MTLCommandBuffer) {
+        countLock.lock()
+        waiting += 1
+        countLock.unlock()
+        commands.addCompletedHandler { [weak self] _ in
+            guard let self else { return }
+            self.countLock.lock()
+            self.waiting -= 1
+            self.countLock.unlock()
+        }
+        commands.commit()
+    }
+
     static let previewPixelFormat: MTLPixelFormat = .bgra8Unorm
 
     init() throws {
@@ -143,6 +169,14 @@ final class FrameProcessor {
 
     func inputPlane(_ index: Int, of buffer: CVPixelBuffer, eightBit: Bool = false) -> CVMetalTexture? {
         plane(index, of: buffer, cache: inputCache, eightBit: eightBit)
+    }
+
+    /// A texture that writes into a BGRA picture.
+    func outputPicture(_ buffer: CVPixelBuffer) -> CVMetalTexture? {
+        var texture: CVMetalTexture?
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, outputCache, buffer, nil, .bgra8Unorm,
+                                                  CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &texture)
+        return texture
     }
 
     private static func makeCache(_ device: MTLDevice, writable: Bool) -> CVMetalTextureCache? {
@@ -246,13 +280,16 @@ final class FrameProcessor {
         dispatch(encoder, pipeline, width: cOutTexture.width, height: cOutTexture.height)
         encoder.endEncoding()
 
-        commands.addCompletedHandler { [inputs] buffer in
+        // With clean planes the camera buffer is not needed any more. Giving it back early keeps the camera running.
+        var held: Any = input
+        if case .video(_, let clean?) = input { held = clean }
+        commands.addCompletedHandler { [inputs, held] buffer in
             // Keep the buffers and their textures alive until the GPU is done.
-            withExtendedLifetime((input, output, inputs, yOut, cOut, backdrop)) {
+            withExtendedLifetime((held, output, inputs, yOut, cOut, backdrop)) {
                 completion(buffer.status == .completed)
             }
         }
-        commands.commit()
+        commit(commands)
     }
 
     /// Sensor data -> log picture.
@@ -273,7 +310,7 @@ final class FrameProcessor {
         commands.addCompletedHandler { [source] _ in
             withExtendedLifetime((raw, source, texture)) {}
         }
-        commands.commit()
+        commit(commands)
         return true
     }
 
@@ -311,13 +348,13 @@ final class FrameProcessor {
             let pointer = buffer.contents().bindMemory(to: SIMD4<Float>.self, capacity: count)
             completion(Array(UnsafeBufferPointer(start: pointer, count: count)))
         }
-        commands.commit()
+        commit(commands)
     }
 
     /// Draws a frame to the screen.
     func preview(input: FrameSource, backdrop: Backdrop?, look: LookState, aids: PreviewAids,
                  pass: MTLRenderPassDescriptor, drawable: MTLDrawable) {
-        guard let commands = commandQueue.makeCommandBuffer(),
+        guard unfinished < 14, let commands = commandQueue.makeCommandBuffer(),
               let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
         var u = uniforms(for: look, backdrop: backdrop, aids: aids)
         var inputs: [CVMetalTexture] = []
@@ -355,6 +392,6 @@ final class FrameProcessor {
             withExtendedLifetime((input, inputs, backdrop)) {}
         }
         commands.present(drawable)
-        commands.commit()
+        commit(commands)
     }
 }

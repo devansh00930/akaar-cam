@@ -58,6 +58,7 @@ final class PersonMask {
 
     /// A small normal picture: faster, and it also works for 10-bit HDR frames.
     private func shrink(_ buffer: CVPixelBuffer) -> CVPixelBuffer? {
+        if CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA, CVPixelBufferGetWidth(buffer) <= 640 { return buffer }
         let width = 640, height = 640 * CVPixelBufferGetHeight(buffer) / max(CVPixelBufferGetWidth(buffer), 1) / 2 * 2
         if small == nil || CVPixelBufferGetHeight(small!) != height {
             let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary

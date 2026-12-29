@@ -28,6 +28,8 @@ Free Apple ID par app 7 din chalti hai. Uske baad step 2 dobara karo.
 - **Flip camera:** gol camera button front aur back ke beech badalta hai. App hamesha back camera par khulti hai.
 - **Noise reduction:** Settings mein, pehle se on. Kam light ka grain kam karta hai. Slo-mo aur photo mein nahi lagta.
 - **Edit:** Exposure, Contrast, Highlights, Shadows, Warmth, Tint, Saturation, Vibrance, Sharpness, Blur (person ke peeche), Vignette. "Save in video" off ho to video flat log hi rehta hai.
+- **Log photo:** PHOTO mode mein LUT panel ka "Log". ProRAW se bani flat 10-bit photo, video wale log jaisi.
+- **Send problem report:** Settings mein. Dikkat ho to yeh file bhejo.
 - **Simple:** ek tap mein normal video. Log, LUT, edits aur RAW band, dobara tap par sab wapas.
 - **Zoom:** preview par pinch karo. Lens button dobara dabane se zoom hat jata hai. RAW mein zoom nahi hai.
 - **AE/AF lock:** preview par der tak dabao, focus aur exposure lock. Ek tap se khul jata hai.

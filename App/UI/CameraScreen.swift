@@ -79,6 +79,10 @@ struct CameraScreen: View {
             panel = .edit
             engine.setEdit(.saturation, 0.3)
         case "simple": engine.setSimple(true)
+        case "logphoto":
+            engine.setMode(.photo)
+            engine.setPhotoLog(true)
+            panel = .lut
         case "photo":
             engine.setMode(.photo)
             engine.fakeShot()
@@ -140,6 +144,7 @@ struct CameraScreen: View {
 
     private var leftText: String {
         if engine.mode == .photo { return "" }
+        if engine.isCheckingRaw { return "Checking RAW" }
         return engine.usesRaw ? "RAW \(engine.rawRate) fps" : "\(engine.minutesLeft) min left"
     }
 
@@ -162,6 +167,7 @@ struct CameraScreen: View {
         if engine.simple { return "SIMPLE" }
         if engine.mode == .photo {
             if engine.usesPhotoRaw { return "RAW" }
+            if engine.usesPhotoLog { return "LOG" }
             return engine.hasLook ? "LUT" : ""
         }
         return engine.savesLook ? "LUT" : "LOG"
@@ -327,12 +333,13 @@ struct CameraScreen: View {
 
             HStack(spacing: 0) {
                 panelButton(.lut).disabled(engine.simple).opacity(engine.simple ? 0.3 : 1)
-                panelButton(.edit).disabled(engine.simple).opacity(engine.simple ? 0.3 : 1)
+                panelButton(.edit).disabled(engine.simple || engine.usesPhotoLog)
+                    .opacity(engine.simple || engine.usesPhotoLog ? 0.3 : 1)
                 panelButton(.exposure)
                 RecordButton(isPhoto: engine.mode == .photo, isRecording: engine.isRecording, isSaving: engine.isSaving) {
                     engine.shutterPressed()
                 }
-                .disabled(!engine.isReady || engine.isSaving)
+                .disabled(!engine.isReady || engine.isSaving || engine.isCheckingRaw)
                 .padding(.horizontal, 6)
                 panelButton(.whiteBalance)
                 panelButton(.focus)
