@@ -143,6 +143,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     /// What the user picked, to go back to when something else does not work.
     private struct Setup: Equatable {
+        var mode: CameraMode
         var lens: Lens
         var captureMode: CaptureMode
         var resolution: Resolution
@@ -231,7 +232,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 setUpOutputs(withAudio: withAudio)
             }
             if videoInput != nil {
-                if !session.isRunning { session.startRunning() }
+                if !session.isRunning { try? guarded { session.startRunning() } }
                 if rawWanted {
                     rawIDs = []
                     rawLastGood = Date()
@@ -250,7 +251,7 @@ final class CameraEngine: NSObject, ObservableObject {
         dataQueue.async { [self] in
             sessionQueue.async { [self] in
                 rawRunning = false
-                if session.isRunning { session.stopRunning() }
+                if session.isRunning { try? guarded { session.stopRunning() } }
             }
         }
     }
@@ -510,18 +511,20 @@ final class CameraEngine: NSObject, ObservableObject {
     /// Goes back to the last setup that worked, so the camera never stays stuck.
     private func setupFailed(_ text: String) {
         message = text
-        let good = lastGood ?? Setup(lens: .wide, captureMode: .standard, resolution: .uhd, fps: 30)
+        let good = lastGood ?? Setup(mode: .video, lens: .wide, captureMode: .standard, resolution: .uhd, fps: 30)
         lastGood = nil
         guard good != currentSetup else { return }
+        mode = good.mode
         lens = good.lens
         captureMode = good.captureMode
         resolution = good.resolution
         fps = good.fps
         updateLenses()
+        updateLook()
         applyFormat()
     }
 
-    private var currentSetup: Setup { Setup(lens: lens, captureMode: captureMode, resolution: resolution, fps: fps) }
+    private var currentSetup: Setup { Setup(mode: mode, lens: lens, captureMode: captureMode, resolution: resolution, fps: fps) }
 
     private func setRawFeed(_ value: Bool) {
         lock.lock()
@@ -530,40 +533,104 @@ final class CameraEngine: NSObject, ObservableObject {
         lock.unlock()
     }
 
+    /// Changes the session in one step. The step is always closed again, also when iOS refuses something:
+    /// an open one makes the next start or stop of the camera close the app.
+    private func editSession(_ work: () throws -> Void) throws {
+        session.beginConfiguration()
+        var problem: Error?
+        do { try guarded(work) } catch { problem = error }
+        do {
+            try guarded { session.commitConfiguration() }
+        } catch {
+            problem = problem ?? error
+            // Back to a setup that iOS accepts, then close.
+            try? guarded { if session.sessionPreset != .inputPriority { session.sessionPreset = .inputPriority } }
+            try? guarded { session.commitConfiguration() }
+        }
+        if let problem { throw problem }
+    }
+
+    private func editDevice(_ device: AVCaptureDevice, _ work: () throws -> Void) throws {
+        try device.lockForConfiguration()
+        defer { device.unlockForConfiguration() }
+        try guarded(work)
+    }
+
+    /// Switches from video to the photo format of this lens.
+    private func usePhotoFormat(_ device: AVCaptureDevice) throws {
+        // 10-bit HDR settings left over from video do not fit a photo format, so they go first.
+        try editSession {
+            try useInput(device)
+            if !session.outputs.contains(videoOutput), session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
+            videoOutput.videoSettings = [:]
+            let spaces = device.activeFormat.supportedColorSpaces
+            if device.activeColorSpace == .HLG_BT2020, let normal = [AVCaptureColorSpace.sRGB, .P3_D65].first(where: spaces.contains) {
+                try editDevice(device) { device.activeColorSpace = normal }
+            }
+        }
+        if session.sessionPreset == .photo { return }
+        do {
+            try editSession {
+                guard session.canSetSessionPreset(.photo) else { throw CameraError.noCamera }
+                session.sessionPreset = .photo
+            }
+        } catch {
+            // Some lenses refuse the preset. Picking the format by hand gives the same picture.
+            Diagnostics.shared.note("photo preset refused, using the format directly")
+            guard let format = CameraEngine.photoFormat(for: device) else { throw CameraError.noCamera }
+            try editSession {
+                if session.sessionPreset != .inputPriority { session.sessionPreset = .inputPriority }
+                try editDevice(device) { device.activeFormat = format }
+            }
+        }
+    }
+
+    /// The largest normal 4:3 format that iOS marks for photos.
+    private static func photoFormat(for device: AVCaptureDevice) -> AVCaptureDevice.Format? {
+        func score(_ format: AVCaptureDevice.Format) -> Int {
+            let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            let photo = format.supportedMaxPhotoDimensions.map { Int($0.width) }.max() ?? 0
+            return (format.isHighestPhotoQualitySupported ? 1_000_000 : 0) + photo * 10 + Int(size.width)
+        }
+        return device.formats
+            .filter { format in
+                let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+                return size.width * 3 == size.height * 4 && size.width <= 4100
+                    && CMFormatDescriptionGetMediaSubType(format.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            }
+            .max { score($0) < score($1) }
+    }
+
     private func configure(lens: Lens, resolution: Resolution, fps: Int, stabilization: Bool) throws -> AVCaptureDevice {
         guard let device = lens.device else { throw CameraError.noCamera }
         guard let format = CameraEngine.format(for: device, lens: lens, resolution: resolution, fps: fps) else {
             throw CameraError.noLogFormat("\(lens.rawValue) at \(resolution.rawValue) \(fps) fps")
         }
 
-        session.beginConfiguration()
-        defer { session.commitConfiguration() }
-
-        if session.sessionPreset != .inputPriority { session.sessionPreset = .inputPriority }
-        try useInput(device)
-        if !session.outputs.contains(videoOutput) {
-            guard session.canAddOutput(videoOutput) else { throw CameraError.noCamera }
-            session.addOutput(videoOutput)
-        }
-
-        try device.lockForConfiguration()
         let tenBit = CameraEngine.isTenBit(format)
-        device.activeFormat = format
-        device.activeColorSpace = tenBit ? .HLG_BT2020 : .sRGB
-        let duration = CMTime(value: 1, timescale: CMTimeScale(fps))
-        device.activeVideoMinFrameDuration = duration
-        device.activeVideoMaxFrameDuration = duration
-        // One tone curve for the whole picture grades better than local HDR processing.
-        if format.isGlobalToneMappingSupported { device.isGlobalToneMappingEnabled = true }
-        device.isSubjectAreaChangeMonitoringEnabled = false
-        setZoom(device, lens: lens)
-        device.unlockForConfiguration()
-
-        try setPixels(tenBit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                      lens: lens)
-
-        if let connection = videoOutput.connection(with: .video), connection.isVideoStabilizationSupported {
-            connection.preferredVideoStabilizationMode = stabilization ? .standard : .off
+        try editSession {
+            if session.sessionPreset != .inputPriority { session.sessionPreset = .inputPriority }
+            try useInput(device)
+            if !session.outputs.contains(videoOutput) {
+                guard session.canAddOutput(videoOutput) else { throw CameraError.noCamera }
+                session.addOutput(videoOutput)
+            }
+            try editDevice(device) {
+                device.activeFormat = format
+                device.activeColorSpace = tenBit ? .HLG_BT2020 : .sRGB
+                let duration = CMTime(value: 1, timescale: CMTimeScale(fps))
+                device.activeVideoMinFrameDuration = duration
+                device.activeVideoMaxFrameDuration = duration
+                // One tone curve for the whole picture grades better than local HDR processing.
+                if format.isGlobalToneMappingSupported { device.isGlobalToneMappingEnabled = true }
+                device.isSubjectAreaChangeMonitoringEnabled = false
+                setZoom(device, lens: lens)
+            }
+            try setPixels(tenBit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                          lens: lens)
+            if let connection = videoOutput.connection(with: .video), connection.isVideoStabilizationSupported {
+                connection.preferredVideoStabilizationMode = stabilization ? .standard : .off
+            }
         }
         return device
     }
@@ -590,15 +657,10 @@ final class CameraEngine: NSObject, ObservableObject {
 
     private func configureRaw(lens: Lens, resolution: Resolution, fps: Int) throws -> AVCaptureDevice {
         guard let device = lens.device else { throw CameraError.noCamera }
-        if rawStep == 2, session.isRunning { session.stopRunning() }
-        do {
-            session.beginConfiguration()
-            defer { session.commitConfiguration() }
-            try useInput(device)
-            // The normal video stays connected: it fills the preview until the first RAW frame arrives.
-            if !session.outputs.contains(videoOutput), session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
-            guard session.canSetSessionPreset(.photo) else { throw CameraError.noRaw(lens.rawValue) }
-            session.sessionPreset = .photo
+        if rawStep == 2, session.isRunning { try? guarded { session.stopRunning() } }
+        // The normal video stays connected: it fills the preview until the first RAW frame arrives.
+        try usePhotoFormat(device)
+        try editSession {
             if photoOutput.isAppleProRAWEnabled { photoOutput.isAppleProRAWEnabled = false }
             photoOutput.maxPhotoQualityPrioritization = .balanced
         }
@@ -622,17 +684,17 @@ final class CameraEngine: NSObject, ObservableObject {
         }) else { throw CameraError.noRaw(lens.rawValue) }
         rawFormat = format
 
-        try device.lockForConfiguration()
-        setZoom(device, lens: lens)
-        let rate = Double(fps)
-        if rawStep == 0, device.activeFormat.videoSupportedFrameRateRanges.contains(where: {
-            $0.minFrameRate <= rate && rate <= $0.maxFrameRate + 0.01
-        }) {
-            // Also stops auto exposure from choosing a shutter slower than one frame.
-            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
-            device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
+        try editDevice(device) {
+            setZoom(device, lens: lens)
+            let rate = Double(fps)
+            if rawStep == 0, device.activeFormat.videoSupportedFrameRateRanges.contains(where: {
+                $0.minFrameRate <= rate && rate <= $0.maxFrameRate + 0.01
+            }) {
+                // Also stops auto exposure from choosing a shutter slower than one frame.
+                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
+                device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
+            }
         }
-        device.unlockForConfiguration()
         return device
     }
 
@@ -831,21 +893,14 @@ final class CameraEngine: NSObject, ObservableObject {
 
     private func configurePhoto(lens: Lens) throws -> AVCaptureDevice {
         guard let device = lens.device else { throw CameraError.noCamera }
-        do {
-            session.beginConfiguration()
-            defer { session.commitConfiguration() }
-            try useInput(device)
-            if !session.outputs.contains(videoOutput), session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
-            guard session.canSetSessionPreset(.photo) else { throw CameraError.noCamera }
-            session.sessionPreset = .photo
+        try usePhotoFormat(device)
+        try editSession {
             photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
             photoOutput.maxPhotoQualityPrioritization = .quality
             setFastCapture(false, zeroLag: true)
         }
         try setPixels(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, lens: lens)
-        try device.lockForConfiguration()
-        setZoom(device, lens: lens)
-        device.unlockForConfiguration()
+        try editDevice(device) { setZoom(device, lens: lens) }
 
         // 48 MP exists on the main camera only, so ask the camera which sizes it has.
         let sizes = device.activeFormat.supportedMaxPhotoDimensions.sorted { $0.width < $1.width }
@@ -1660,7 +1715,7 @@ final class CameraEngine: NSObject, ObservableObject {
             rawRunning = false
             rawIDs = []
             rawLastGood = Date()
-            if didSetUp, !session.isRunning { session.startRunning() }
+            if didSetUp, !session.isRunning { try? guarded { session.startRunning() } }
             if rawWanted { startRaw() }
         }
     }
