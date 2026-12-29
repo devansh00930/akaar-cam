@@ -85,7 +85,7 @@ for (name, calm, blur) in [("plain", false, false), ("noise reduction", true, fa
     let v = luma(last!)
     // Same picture, new noise: whatever differs between two frames is noise.
     let change = zip(v, luma(before!)).map { $0 - $1 }
-    print(name, String(format: "| %.1f ms per frame | level %.0f | grain %.2f", each, v.reduce(0, +) / 400, spread(v)),
+    print(name, String(format: "| %.1f ms per frame | level %.0f | noise %.2f", each, v.reduce(0, +) / 400, spread(change) / 1.414),
           "| frames with blur", found, "| most jobs waiting", peak, "| left", processor.unfinished, "|", reducer.summary)
     if name == "noise reduction + blur", let image = CIContext().jpegRepresentation(
         of: CIImage(cvPixelBuffer: last!).transformed(by: CGAffineTransform(scaleX: 0.2, y: 0.2)),

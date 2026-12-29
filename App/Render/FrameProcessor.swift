@@ -84,8 +84,9 @@ final class FrameProcessor {
         return waiting
     }
 
-    /// The GPU is more than two frames behind: extras like noise reduction are skipped until it has caught up.
-    var isBehind: Bool { unfinished > 7 }
+    /// The GPU is about three frames behind (a frame is up to four jobs, plus the preview): extras like
+    /// noise reduction are skipped until it has caught up.
+    var isBehind: Bool { unfinished > 12 }
 
     func commit(_ commands: MTLCommandBuffer) {
         countLock.lock()
@@ -354,7 +355,7 @@ final class FrameProcessor {
     /// Draws a frame to the screen.
     func preview(input: FrameSource, backdrop: Backdrop?, look: LookState, aids: PreviewAids,
                  pass: MTLRenderPassDescriptor, drawable: MTLDrawable) {
-        guard unfinished < 14, let commands = commandQueue.makeCommandBuffer(),
+        guard unfinished < 18, let commands = commandQueue.makeCommandBuffer(),
               let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
         var u = uniforms(for: look, backdrop: backdrop, aids: aids)
         var inputs: [CVMetalTexture] = []
