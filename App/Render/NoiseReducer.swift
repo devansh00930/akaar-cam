@@ -145,6 +145,13 @@ final class NoiseReducer {
         return u
     }
 
+    /// What was learned about the noise, for tests and reports.
+    var summary: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return "\(learned) checks, " + curve.map { String(format: "%.4f", $0) }.joined(separator: " ")
+    }
+
     // MARK: How strong is the noise
 
     private func learn(_ commands: MTLCommandBuffer, now: MTLTexture, old: MTLTexture, light: SIMD4<Float>) {

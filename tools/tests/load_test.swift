@@ -61,7 +61,7 @@ for (name, calm, blur) in [("plain", false, false), ("noise reduction", true, fa
     let done = DispatchGroup()
     var look = LookState()
     look.blur = blur ? 0.6 : 0
-    var last: CVPixelBuffer?, found = 0, peak = 0
+    var last: CVPixelBuffer?, before: CVPixelBuffer?, found = 0, peak = 0
     let began = Date()
     for i in 0..<48 {
         let input = frames[i % 6]
@@ -75,14 +75,18 @@ for (name, calm, blur) in [("plain", false, false), ("noise reduction", true, fa
             done.leave()
         }
         peak = max(peak, processor.unfinished)
+        before = last
         last = output
+        if blur, i == 3 { Thread.sleep(forTimeInterval: 2) }       // the first search loads the model
         if i % 3 == 2 { done.wait() }
     }
     done.wait()
-    let each: Double = Date().timeIntervalSince(began) / 48 * 1000
+    let each: Double = (Date().timeIntervalSince(began) - (blur ? 2 : 0)) / 48 * 1000
     let v = luma(last!)
+    // Same picture, new noise: whatever differs between two frames is noise.
+    let change = zip(v, luma(before!)).map { $0 - $1 }
     print(name, String(format: "| %.1f ms per frame | level %.0f | grain %.2f", each, v.reduce(0, +) / 400, spread(v)),
-          "| frames with blur", found, "| most jobs waiting", peak, "| left", processor.unfinished)
+          "| frames with blur", found, "| most jobs waiting", peak, "| left", processor.unfinished, "|", reducer.summary)
     if name == "noise reduction + blur", let image = CIContext().jpegRepresentation(
         of: CIImage(cvPixelBuffer: last!).transformed(by: CGAffineTransform(scaleX: 0.2, y: 0.2)),
         colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [:]) {
