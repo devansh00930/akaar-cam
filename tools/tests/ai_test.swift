@@ -126,8 +126,11 @@ do {
 } catch AIError.paused { print("AI TEST pause ok") }
 
 // A large source
-let table = LUTTable.float(size: 2, rgb: (0..<8).flatMap { [Float($0 & 1), Float($0 >> 1 & 1), Float($0 >> 2)] })
-if try finisher.finish(jpeg(person), fix: LensFix(), table: table, effects: PhotoEffects(sharpen: 0.3, vignette: 0.5, blur: 0.5)).data.count < 10_000 { fail("LUT and effects") }
+var corners: [Float] = []
+for k in 0..<8 { corners += [Float(k & 1), Float((k >> 1) & 1), Float(k >> 2)] }
+let graded = try finisher.finish(jpeg(person), fix: LensFix(), table: LUTTable.float(size: 2, rgb: corners),
+                                 effects: PhotoEffects(sharpen: 0.3, vignette: 0.5, blur: 0.5))
+if graded.data.count < 10_000 { fail("LUT and effects") }
 let large = moved(person.transformed(by: CGAffineTransform(scaleX: 4800 / person.extent.width, y: 4800 / person.extent.width)))
 do {
     let began = Date()

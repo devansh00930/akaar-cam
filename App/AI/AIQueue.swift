@@ -114,7 +114,7 @@ final class AIQueue: ObservableObject {
     }
 
     private func remove(_ name: String) {
-        for end in [".photo", ".json", ".lut"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(name + end)) }
+        for end in [".photo", ".json", ".lut", ".try"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(name + end)) }
     }
 
     #if targetEnvironment(simulator)
@@ -144,6 +144,11 @@ final class AIQueue: ObservableObject {
         let file = folder.appendingPathComponent(job.name + ".photo")
         queue.async { [self] in
             guard let data = try? Data(contentsOf: file) else { return DispatchQueue.main.async { self.ended(job, nil, nil) } }
+            // A photo that made iOS close the app twice is saved as it is, or the app would close again and again.
+            let marker = folder.appendingPathComponent(job.name + ".try")
+            let tries = (try? Data(contentsOf: marker))?.count ?? 0
+            if tries >= 2 { return save(data, job, "AI did not work, original saved") }
+            try? Data(count: tries + 1).write(to: marker)
             let began = Date()
             do {
                 let result = try guarded {
@@ -153,6 +158,7 @@ final class AIQueue: ObservableObject {
                                                result.insight.labels.joined(separator: " "), result.insight.faces.count, result.insight.text.count))
                 save(result.data, job, result.summary)
             } catch AIError.paused {
+                try? FileManager.default.removeItem(at: marker)
                 DispatchQueue.main.async { self.isWorking = false }      // goes on when the app is open again
             } catch {
                 Diagnostics.shared.note("AI failed: \(error.localizedDescription)")
