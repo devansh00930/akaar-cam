@@ -5,7 +5,7 @@ struct PhotoPlan {
     var lift: Float = 0          // stops
     var squeeze: Float = 1       // contrast of the large areas
     var detail: Float = 1.16
-    var sharpen: Float = 0.75
+    var sharpen: Float = 0.9
     var black: Float = 0
     var vibrance: Float = 0.2
     /// Large areas of the picture: base = a * stops + b. Two numbers for each point.

@@ -157,6 +157,26 @@ do {
         check(abs(dark(after)) < 0.25 * dark(before) && after.extent.size == before.extent.size, "sky spot fixed in a photo turned \(turn)")
     }
 }
+// Strong P3 red stays a strong red, and a bright red lamp keeps its rings
+do {
+    let p3 = CGColorSpace(name: CGColorSpace.displayP3)!
+    let w = 1024, h = 768
+    var pixels = [UInt8](repeating: 255, count: w * h * 4)
+    for y in 0..<h { for x in 0..<w {
+        let d = Float((x - 512) * (x - 512) + (y - 384) * (y - 384)).squareRoot()
+        let lamp = d < 200
+        pixels[(y * w + x) * 4] = lamp ? UInt8(238 + 10 * sin(d / 8)) : 40
+        pixels[(y * w + x) * 4 + 1] = lamp ? 20 : 34
+        pixels[(y * w + x) * 4 + 2] = lamp ? 34 : 32
+    } }
+    let lamp = CIImage(bitmapData: Data(pixels), bytesPerRow: w * 4, size: CGSize(width: w, height: h), format: .RGBA8, colorSpace: p3)
+    let data = try CIContext().heif10Representation(of: lamp, colorSpace: p3, options: [:])
+    let done = PhotoGrader.grade(data, table: nil, strength: 1, repair: PhotoRepair(fixer: fixer, haze: 0.04, enhance: true))!
+    let after = CIImage(data: done)!
+    let bright = value(after, 0.5 + 100.5 / 1024, 0.5, 3, space: p3), dark = value(after, 0.5 + 125.7 / 1024, 0.5, 3, space: p3)
+    print("P3 red before 0.97/0.89, green 0.08 | after", bright, dark)
+    check(bright[1] < 0.13 && bright[0] - dark[0] > 0.02 && bright[0] < 1.002, "strong red keeps its colour and rings")
+}
 // HDR layer: turned with the picture, bright part stays bright
 do {
     let grey = CIImage(color: CIColor(red: 0.6, green: 0.6, blue: 0.6, colorSpace: srgb)!).cropped(to: CGRect(x: 0, y: 0, width: 1024, height: 768))

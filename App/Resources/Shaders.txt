@@ -48,10 +48,18 @@ static float3 logOf(float3 scene) {
 // Normal 8-bit picture (photo, slow motion) -> RGB
 static float3 normalRGB(float ySample, float2 cSample, constant FrameUniforms &u) {
     float2 c = (cSample * 255.0f - 128.0f) / 255.0f;
-    float3 rgb = u.bt601 > 0.5f
+    bool wide = u.bt601 > 1.5f;                    // 2 is added for Display P3
+    float matrix = wide ? u.bt601 - 2.0f : u.bt601;
+    float3 rgb = matrix > 0.5f
         ? float3(ySample + 1.402f * c.y, ySample - 0.344136f * c.x - 0.714136f * c.y, ySample + 1.772f * c.x)
         : float3(ySample + 1.5748f * c.y, ySample - 0.187324f * c.x - 0.468124f * c.y, ySample + 1.8556f * c.x);
-    return clamp(rgb, 0.0f, 1.0f);
+    rgb = clamp(rgb, 0.0f, 1.0f);
+    if (wide) {
+        float3 v = pow(rgb, 2.2f);
+        v = float3(1.2249f * v.x - 0.2247f * v.y, 1.0420f * v.y - 0.0420f * v.x, 1.0979f * v.z - 0.0196f * v.x - 0.0786f * v.y);
+        rgb = pow(clamp(v, 0.0f, 1.0f), 0.4545f);
+    }
+    return rgb;
 }
 
 // Undoes the "Natural" look, so every LUT also works on normal pictures
@@ -826,7 +834,7 @@ kernel void finishPhoto(device const float4 *in              [[buffer(0)]],
                 }
             }
             float fine = here - ring[0], wide = ring[0] - ring[1], broad = ring[1] - ring[2];
-            fine *= smoothstep(u.noise, 3.0f * u.noise, abs(fine));
+            fine *= smoothstep(u.noise * 0.8f, 2.4f * u.noise, abs(fine));
             wide *= smoothstep(u.noise * 0.6f, 2.0f * u.noise, abs(wide));
             broad *= smoothstep(u.noise * 0.45f, 1.5f * u.noise, abs(broad));
             float edge = clamp((fine + 0.7f * wide + 0.5f * broad) * u.sharpen, -0.5f, 0.42f);
@@ -845,7 +853,13 @@ kernel void finishPhoto(device const float4 *in              [[buffer(0)]],
             edge *= 1.0f - 0.7f * skin;
             target -= (now - base) * (u.detail - 1.0f) * 0.7f * skin;
             float deep = smoothstep(-9.0f, -5.0f, now);        // the darkest areas are mostly noise
-            light *= exp2(mix(u.lift * 0.5f, target - now + edge, deep));
+            float change = exp2(mix(u.lift * 0.5f, target - now + edge, deep));
+            if (u.isLight < 0.5f && change > 1.0f) {
+                // Bright and colourful parts, like a red lamp, only get as much light as fits. 3.6 is just below white.
+                float room = max(3.6f / max(max(light.x, max(light.y, light.z)), 0.0001f) - 1.0f, 0.001f);
+                change = 1.0f + room * (1.0f - exp(-(change - 1.0f) / room));
+            }
+            light *= change;
         }
         result = u.isLight > 0.5f ? logOf(light) : lightToNormal(light);
         if (u.enhance > 0.5f && u.isLight < 0.5f) {

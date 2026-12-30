@@ -683,7 +683,7 @@ final class CameraEngine: NSObject, ObservableObject {
             if !session.outputs.contains(videoOutput), session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
             videoOutput.videoSettings = [:]
             let spaces = device.activeFormat.supportedColorSpaces
-            if device.activeColorSpace == .HLG_BT2020, let normal = [AVCaptureColorSpace.sRGB, .P3_D65].first(where: spaces.contains) {
+            if device.activeColorSpace == .HLG_BT2020, let normal = [AVCaptureColorSpace.P3_D65, .sRGB].first(where: spaces.contains) {
                 try editDevice(device) { device.activeColorSpace = normal }
             }
         }
@@ -1019,7 +1019,12 @@ final class CameraEngine: NSObject, ObservableObject {
             setFastCapture(false, zeroLag: true)
         }
         try setPixels(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, lens: lens)
-        try editDevice(device) { setZoom(device, lens: lens) }
+        try editDevice(device) {
+            setZoom(device, lens: lens)
+            // The wide colours of the iPhone. In sRGB strong red and green get cut off.
+            if device.activeFormat.supportedColorSpaces.contains(.P3_D65) { device.activeColorSpace = .P3_D65 }
+        }
+        Diagnostics.shared.note("photo colours \(device.activeColorSpace == .P3_D65 ? "P3" : "sRGB")")
 
         // 48 MP exists on the main camera only, so ask the camera which sizes it has.
         let sizes = device.activeFormat.supportedMaxPhotoDimensions.sorted { $0.width < $1.width }
