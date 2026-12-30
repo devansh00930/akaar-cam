@@ -38,7 +38,7 @@ Free Apple ID par app 7 din chalti hai. Uske baad step 2 dobara karo.
 - **Reels safe area** aur **Timer:** Settings mein.
 - **Lens Fix (patti wala button):** Spot Fix lens ke andar ke dhabbe hatata hai, log aur LUT se pehle. Calibrate se 0.5x, 1x aur 3x ka alag map banta hai (2x wahi 1x wala use karta hai). Jis lens par dhabbe fix ho rahe hain wahan stabilization band rehti hai. ProRAW file waisi hi rehti hai.
 - **Dehaze:** halka dhundhlapan kam karta hai. 1x par pehle se 25.
-- **Enhance:** photo aur video dono mein, Simple aur Log mein bhi. Log flat hi rehta hai, sirf detail badhti hai. ProRAW file waisi hi rehti hai.
+- **Enhance:** photo mein asli texture aur halka natural grain. Photo aur video dono mein, Simple aur Log mein bhi. Log flat hi rehta hai, sirf detail badhti hai. ProRAW file waisi hi rehti hai.
 - **Sound:** 48 kHz, 24-bit, phone allow kare to stereo.
 - **Standard mode:** Apple ka 10-bit HDR (HLG) video log curve mein badalta hai. 60 fps tak, smooth.
 

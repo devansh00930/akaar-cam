@@ -99,7 +99,7 @@ final class PhotoFixer {
                 u.sharpen = plan.sharpen
                 u.black = plan.black
                 u.vibrance = plan.vibrance
-                u.grain = 1
+                u.grain = max(width, height) > 3000 ? 1 : 0.6      // a small photo shows grain larger
                 if isLight || repair.keepsLight {
                     u.grain = 0
                     u.lift = 0
