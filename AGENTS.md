@@ -12,12 +12,14 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 
 ## State on 31 Dec 2026
 
-- Version 2.1 (AI Enhance) is finished and built: release `v2.1-build17`. All tests and the simulator check passed. Installed on the phone on 31 Dec 2026 with Sideloadly, not tested by him yet.
+- Version 2.1 (AI Enhance) was installed on 31 Dec 2026.
+- Version 2.2: the AI goes on when the app is closed or the phone is locked. Tests passed. The part that only a real iPhone can show is open: whether iOS gives the long background time to a sideloaded app (`AKLongWork`) and whether the Neural Engine works in the background. Without it there are about 30 seconds after closing, then the photo waits for the next start. The problem report says what happened ("no long time", "closed with", "Neural Engine refused").
+- Before each install run `tools/patch_ipa.py`, or the long background time is refused. Sideloadly changes the bundle ID.
 - The repo is public now, so builds are free. The Apple silicon Macs of GitHub can be busy for a long time ("job was not acquired by Runner"), so the IPA is built on `macos-15-intel`. The tests need Apple silicon: push to `simulator-check` uses `macos-15`, or start the workflow by hand with the runner `macos-26`.
 
 ### Next steps
 
-1. For a new version: download `AkaarCam.ipa` from the newest release.
+1. For a new version: download `AkaarCam.ipa` from the newest release and run `tools/patch_ipa.py` on it.
 2. Install with Sideloadly on his PC: iPhone on cable, choose the new IPA, he signs in, Start. Free Apple ID: the app runs 7 days, then install again. The 2.1 on the phone ends about 7 Jan 2027.
 3. Ask him to test 2.1 on the phone and to send Settings > Send problem report. Lines starting with `AI` show the time per photo and what was recognised. Time and memory on the phone are not known yet. On the build Mac (CPU only) one 12 MP photo took about 63 s and roughly 900 MB on top.
 4. 2.0 was never confirmed by him either: colour of Simple video (was yellow in 1.9) and brightness of Log photos.

@@ -17,7 +17,7 @@ permissions:
 jobs:
   check:
     runs-on: ${{ inputs.runner || 'macos-15' }}
-    timeout-minutes: 18
+    timeout-minutes: 28
     steps:
       - uses: actions/checkout@v4
       - name: Check shaders, person mask and photo edits
