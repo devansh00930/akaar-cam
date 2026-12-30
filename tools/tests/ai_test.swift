@@ -6,6 +6,7 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+setbuf(stdout, nil)
 func fail(_ text: String) { print("error: AI TEST \(text)") }
 
 let context = CIContext()
@@ -144,7 +145,6 @@ AIFinisher.step = {
     print("AI TEST memory after \($0):", String(format: "%.1f s,", Date().timeIntervalSince(clock)), "\(memory().0), most \(memory().1) MB")
     clock = Date()
 }
-setbuf(stdout, nil)
 for width in [3024.0, 6048.0] {     // finished by the arithmetic of makePicture
     let large = try autoreleasepool { () -> Data in
         jpeg(moved(person.transformed(by: CGAffineTransform(scaleX: width / person.extent.width, y: width / person.extent.width))))

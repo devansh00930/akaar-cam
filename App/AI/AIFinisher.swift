@@ -97,9 +97,10 @@ final class AIFinisher {
             // A dark portrait has soft shadows of its own, so there the measuring is more careful.
             repair.isStrong = insight.subject != .person
             let isLarge = plain.extent.width * plain.extent.height > 16_000_000
-            guard let photoNow = autoreleasepool(invoking: { () -> CIImage? in
+            guard let kept = autoreleasepool(invoking: { () -> Stored? in
                 fixer.run(plain, repair: repair, isLight: false).flatMap { stored(CIImage(cgImage: $0).oriented(turn), isExact: !isLarge) }
             }) else { throw AIError.failed }
+            let photoNow = kept.image
             context.clearCaches()
             if isPaused() { throw AIError.paused }
 
@@ -122,7 +123,7 @@ final class AIFinisher {
             if ProcessInfo.processInfo.thermalState == .critical { amount = 0 }
             if isLarge { amount *= 0.7 }
             AIFinisher.step?("colour")
-            let finished = try makePicture(photoNow, isLarge: isLarge, model: isNoisy ? "DetailClean" : "DetailSoft", amount: CGFloat(amount),
+            let finished = try makePicture(kept, isLarge: isLarge, model: isNoisy ? "DetailClean" : "DetailSoft", amount: CGFloat(amount),
                                            insight: insight, cube: cube, isPaused: isPaused, progress: progress)
             AIFinisher.step?("detail")
             let picture = CIImage(cgImage: finished)
@@ -143,7 +144,7 @@ final class AIFinisher {
 
     /// The picture in memory that the graphics chip can read directly. Otherwise it is copied again for each tile.
     /// An iPhone photo has 8 bits, so that is enough for a very large one.
-    private func stored(_ image: CIImage, isExact: Bool) -> CIImage? {
+    private func stored(_ image: CIImage, isExact: Bool) -> Stored? {
         let e = image.extent.integral
         var made: CVPixelBuffer?
         CVPixelBufferCreate(nil, Int(e.width), Int(e.height), isExact ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA,
@@ -151,14 +152,19 @@ final class AIFinisher {
         guard let buffer = made else { return nil }
         context.render(image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)), to: buffer,
                        bounds: CGRect(x: 0, y: 0, width: e.width, height: e.height), colorSpace: space)
-        return CIImage(cvPixelBuffer: buffer, options: [.colorSpace: space])
+        return Stored(image: CIImage(cvPixelBuffer: buffer, options: [.colorSpace: space]), buffer: buffer)
+    }
+
+    private struct Stored {
+        let image: CIImage
+        let buffer: CVPixelBuffer
     }
 
     /// Colours are measured on this one. Blurring the full picture would need a lot of memory.
     private func smallCopy(_ image: CIImage) -> CIImage? {
         let e = image.extent
         let k = min(1, 1024 / max(e.width, e.height))
-        return stored(scaled(image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)), by: k), isExact: true)
+        return stored(scaled(image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)), by: k), isExact: true)?.image
     }
 
     private func scaled(_ image: CIImage, by factor: CGFloat) -> CIImage {
@@ -202,12 +208,12 @@ final class AIFinisher {
 
     /// The photo in twice the size (a large one keeps its size), with the AI's detail and colours.
     /// Everything after the model is plain arithmetic: Core Image without the graphics chip is much slower.
-    private func makePicture(_ photo: CIImage, isLarge: Bool, model name: String, amount: CGFloat, insight: PhotoInsight, cube: [Float]?,
+    private func makePicture(_ photo: Stored, isLarge: Bool, model name: String, amount: CGFloat, insight: PhotoInsight, cube: [Float]?,
                              isPaused: () -> Bool, progress: (Double) -> Void) throws -> CGImage {
-        guard let full = photo.pixelBuffer else { throw AIError.failed }
+        let full = photo.buffer
         var half = full
         if isLarge {
-            guard let small = stored(scaled(photo, by: 0.5), isExact: true)?.pixelBuffer else { throw AIError.failed }
+            guard let small = stored(scaled(photo.image, by: 0.5), isExact: true)?.buffer else { throw AIError.failed }
             half = small
         }
         CVPixelBufferLockBaseAddress(full, .readOnly)
