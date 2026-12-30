@@ -7,6 +7,7 @@ enum Panel: String, CaseIterable, Identifiable {
     case exposure = "Exposure"
     case whiteBalance = "WB"
     case focus = "Focus"
+    case fix = "Lens Fix"
 
     var id: String { rawValue }
 
@@ -17,6 +18,7 @@ enum Panel: String, CaseIterable, Identifiable {
         case .exposure: return "plusminus.circle"
         case .whiteBalance: return "thermometer.medium"
         case .focus: return "scope"
+        case .fix: return "bandage"
         }
     }
 }
@@ -45,6 +47,7 @@ struct CameraScreen: View {
                     Spacer()
                     controls
                 }
+                if engine.calibration != .off { CalibrationView(engine: engine) }
             }
         }
         #if targetEnvironment(simulator)
@@ -79,6 +82,10 @@ struct CameraScreen: View {
             panel = .edit
             engine.setEdit(.saturation, 0.3)
         case "simple": engine.setSimple(true)
+        case "fix":
+            engine.setMode(.photo)
+            panel = .fix
+        case "calibrate": engine.fakeCalibration()
         case "logphoto":
             engine.setMode(.photo)
             engine.setPhotoLog(true)
@@ -168,7 +175,7 @@ struct CameraScreen: View {
         if engine.mode == .photo {
             if engine.usesPhotoRaw { return "RAW" }
             if engine.usesPhotoLog { return "LOG" }
-            return engine.hasLook ? "LUT" : ""
+            return engine.hasLook ? "LUT" : engine.usesEnhance ? "ENHANCE" : ""
         }
         return engine.savesLook ? "LUT" : "LOG"
     }
@@ -236,6 +243,7 @@ struct CameraScreen: View {
             assistButton("Focus peaking", "camera.metering.spot", isOn: $engine.showPeaking)
             assistButton("Histogram", "chart.bar.fill", isOn: $engine.showHistogram)
             assistButton("Grid", "grid", isOn: $engine.showGrid)
+            assistButton("Lens Fix", "bandage", isOn: Binding(get: { panel == .fix }, set: { panel = $0 ? .fix : nil }))
             Button { engine.allAuto() } label: {
                 Text("AUTO").font(.system(size: 10, weight: .bold)).assistLook(isOn: false)
             }
@@ -270,6 +278,7 @@ struct CameraScreen: View {
                     case .exposure: ExposurePanel(engine: engine)
                     case .whiteBalance: WhiteBalancePanel(engine: engine)
                     case .focus: FocusPanel(engine: engine)
+                    case .fix: FixPanel(engine: engine)
                     }
                 }
                 .frame(maxWidth: .infinity)

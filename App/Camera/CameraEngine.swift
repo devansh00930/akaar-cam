@@ -26,6 +26,11 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published private(set) var zoom: CGFloat = 1        // on top of the lens, 1 = none
     @Published private(set) var isLocked = false         // focus and exposure held by a long press
     @Published private(set) var lastShot: Shot?
+    @Published private(set) var spotFix: Bool
+    @Published private(set) var spotMaps: [Lens: SpotMap] = [:]
+    @Published private(set) var dehazeValues: [String: Float] = [:]    // one for each camera
+    @Published private(set) var enhance: Bool
+    @Published var calibration = CalibrationStep.off
 
     @Published private(set) var mode = CameraMode.video
     @Published private(set) var photoSize: PhotoSize
@@ -88,7 +93,12 @@ final class CameraEngine: NSObject, ObservableObject {
 
     private var videoInput: AVCaptureDeviceInput?          // sessionQueue
     private var didSetUp = false                           // sessionQueue
-    private var device: AVCaptureDevice?                   // main
+    private(set) var device: AVCaptureDevice?              // main
+    var lensBefore = Lens.wide                             // main, the lens before the calibration
+    private var gainTextures: [Lens: MTLTexture] = [:]     // main
+    private var photoFixer: PhotoFixer?
+    private var veilMaker: VeilMaker?                      // dataQueue
+    private var wallMeter: WallMeter?                      // dataQueue
     private var rotation: AVCaptureDevice.RotationCoordinator?
     private var recorder: VideoRecorder?                   // dataQueue
     private var developer: RawDeveloper?                   // dataQueue
@@ -134,6 +144,10 @@ final class CameraEngine: NSObject, ObservableObject {
     private let lock = NSLock()
     private var frame: FrameSource?
     private var backdrop: Backdrop?
+    private var frameFix = LensFix()  // the fix that belongs to `frame`
+    private var fix = LensFix()       // the fix for new frames, still without the haze picture
+    private var lastBehind = Date.distantPast
+    private var isHotForFrames = false
     private var uprightAngle = 90
     private var look = LookState()
     private var aids = PreviewAids()
@@ -160,6 +174,8 @@ final class CameraEngine: NSObject, ObservableObject {
         let savedFPS = defaults.integer(forKey: "fps")
         fps = frameRates.contains(savedFPS) ? savedFPS : 25
         stabilization = defaults.object(forKey: "stabilization") as? Bool ?? true
+        spotFix = defaults.object(forKey: "spotFix") as? Bool ?? true
+        enhance = defaults.object(forKey: "enhance") as? Bool ?? true
         saveLUTInVideo = defaults.bool(forKey: "saveLUTInVideo")
         simple = defaults.bool(forKey: "simple")
         lockWhenRecording = defaults.object(forKey: "lockWhenRecording") as? Bool ?? true
@@ -196,6 +212,15 @@ final class CameraEngine: NSObject, ObservableObject {
             developer = RawDeveloper(processor: processor)
             reducer = try? NoiseReducer(processor: processor)
             backdropMaker = try? BackdropMaker(processor: processor)
+            veilMaker = try? VeilMaker(processor: processor)
+            wallMeter = try? WallMeter(processor: processor)
+            photoFixer = try? PhotoFixer(processor: processor)
+        }
+        for lens in Lens.calibrated {
+            if let map = SpotStore.load(lens.rawValue) { spotMaps[lens] = map }
+        }
+        for (name, value) in defaults.dictionary(forKey: "dehaze") ?? [:] {
+            if let number = value as? NSNumber { dehazeValues[name] = number.floatValue }
         }
 
         let center = NotificationCenter.default
@@ -282,7 +307,7 @@ final class CameraEngine: NSObject, ObservableObject {
     // MARK: Modes
 
     /// RAW frames are used for normal video only.
-    var usesRaw: Bool { mode == .video && captureMode == .raw && !simple }
+    var usesRaw: Bool { mode == .video && captureMode == .raw && !simple && calibration == .off }
 
     /// What the camera runs at in the current mode.
     private var cameraRate: Int {
@@ -308,7 +333,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     /// Portrait width divided by height.
     var previewAspect: CGFloat {
-        mode == .photo || (usesRaw && resolution == .openGate) ? 3.0 / 4.0 : 9.0 / 16.0
+        mode == .photo || calibration != .off || (usesRaw && resolution == .openGate) ? 3.0 / 4.0 : 9.0 / 16.0
     }
 
     func setMode(_ value: CameraMode) {
@@ -402,6 +427,89 @@ final class CameraEngine: NSObject, ObservableObject {
         applyFormat()
     }
 
+    /// Changes the camera without remembering it, for the calibration.
+    func useLens(_ value: Lens) {
+        lens = lenses.contains(value) ? value : .wide
+        applyFormat()
+    }
+
+    // MARK: Lens fix, see CameraEngine+LensFix.swift
+
+    func setSpotFix(_ value: Bool) {
+        guard !isRecording else { return }
+        let before = stabilizes
+        spotFix = value
+        UserDefaults.standard.set(value, forKey: "spotFix")
+        if stabilizes != before, mode != .photo, calibration == .off { applyFormat() } else { updateFix() }
+    }
+
+    func setDehaze(_ value: Float) {
+        dehazeValues[lens.camera.rawValue] = value
+        UserDefaults.standard.set(dehazeValues, forKey: "dehaze")
+        updateFix()
+    }
+
+    func setEnhance(_ value: Bool) {
+        enhance = value
+        UserDefaults.standard.set(value, forKey: "enhance")
+    }
+
+    func keepMap(_ map: SpotMap, for lens: Lens) {
+        spotMaps[lens] = map
+        gainTextures[lens] = nil
+    }
+
+    func gainTexture(for lens: Lens, map: SpotMap) -> MTLTexture? {
+        if gainTextures[lens] == nil { gainTextures[lens] = processor?.gainTexture(map) }
+        return gainTextures[lens]
+    }
+
+    func setFix(_ value: LensFix) {
+        lock.lock()
+        fix = value
+        lock.unlock()
+    }
+
+    /// The phone is hot or the GPU was late in the last seconds. The preview gets simpler then, the recording does not.
+    var isStrained: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isHotForFrames || Date().timeIntervalSince(lastBehind) < 4
+    }
+
+    func measureWall(_ completion: @escaping (WallMeter.Sums?) -> Void) {
+        dataQueue.async { [self] in
+            guard let wallMeter else { return completion(nil) }
+            wallMeter.begin { sums in DispatchQueue.global(qos: .userInitiated).async { completion(sums) } }
+        }
+    }
+
+    func cancelMeasuring() { dataQueue.async { self.wallMeter?.cancel() } }
+
+    private func configureCalibration(lens: Lens) throws -> AVCaptureDevice {
+        guard let device = lens.device, let format = CameraEngine.calibrationFormat(for: device) else { throw CameraError.noCamera }
+        let tenBit = CameraEngine.isTenBit(format)
+        try editSession {
+            if session.sessionPreset != .inputPriority { session.sessionPreset = .inputPriority }
+            try useInput(device)
+            if !session.outputs.contains(videoOutput), session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
+            try editDevice(device) {
+                device.activeFormat = format
+                device.activeColorSpace = tenBit ? .HLG_BT2020 : .sRGB
+                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+                device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+                if format.isGlobalToneMappingSupported { device.isGlobalToneMappingEnabled = true }
+                setZoom(device, lens: lens)
+            }
+            try setPixels(tenBit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                          lens: lens)
+            if let connection = videoOutput.connection(with: .video), connection.isVideoStabilizationSupported {
+                connection.preferredVideoStabilizationMode = .off
+            }
+        }
+        return device
+    }
+
     var backLenses: [Lens] { lenses.filter { $0 != .front } }
 
     /// Front camera <-> the back lens used last.
@@ -420,6 +528,7 @@ final class CameraEngine: NSObject, ObservableObject {
             device.videoZoomFactor = min(max(factor, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
         }
         zoom = level
+        updateFix()
     }
 
     func setNoiseReduction(_ value: Bool) {
@@ -469,7 +578,7 @@ final class CameraEngine: NSObject, ObservableObject {
     private func applyFormat() {
         let mode = self.mode, raw = usesRaw
         let lens = self.lens, resolution = cameraResolution, fps = cameraRate
-        let stabilization = self.stabilization
+        let stabilization = stabilizes, isCalibrating = calibration != .off
         setupCount += 1
         let count = setupCount
         isReady = false
@@ -479,12 +588,13 @@ final class CameraEngine: NSObject, ObservableObject {
                 rawWanted = raw
                 rawIDs = []
                 setRawFeed(raw)
-                Diagnostics.shared.note("setup \(mode.rawValue) \(raw ? "RAW step \(rawStep)" : "") \(lens.rawValue) \(resolution.rawValue) \(fps)")
+                Diagnostics.shared.note("setup \(isCalibrating ? "calibration" : mode.rawValue) \(raw ? "RAW step \(rawStep)" : "") \(lens.rawValue) \(resolution.rawValue) \(fps)")
                 rawProbe = nil
                 rawProbed = false
                 rawTarget = 2
                 let device = try guarded {
-                    raw ? try configureRaw(lens: lens, resolution: resolution, fps: fps)
+                    isCalibrating ? try configureCalibration(lens: lens)
+                        : raw ? try configureRaw(lens: lens, resolution: resolution, fps: fps)
                         : mode == .photo ? try configurePhoto(lens: lens)
                         : try configure(lens: lens, resolution: resolution, fps: fps, stabilization: stabilization)
                 }
@@ -511,6 +621,7 @@ final class CameraEngine: NSObject, ObservableObject {
     /// Goes back to the last setup that worked, so the camera never stays stuck.
     private func setupFailed(_ text: String) {
         message = text
+        calibration = .off
         let good = lastGood ?? Setup(mode: .video, lens: .wide, captureMode: .standard, resolution: .uhd, fps: 30)
         lastGood = nil
         guard good != currentSetup else { return }
@@ -860,7 +971,7 @@ final class CameraEngine: NSObject, ObservableObject {
         device.videoZoomFactor = min(max(zoom, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
     }
 
-    private static func isTenBit(_ format: AVCaptureDevice.Format) -> Bool {
+    static func isTenBit(_ format: AVCaptureDevice.Format) -> Bool {
         CMFormatDescriptionGetMediaSubType(format.formatDescription) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             && format.supportedColorSpaces.contains(.HLG_BT2020)
     }
@@ -928,21 +1039,23 @@ final class CameraEngine: NSObject, ObservableObject {
         canFocus = device.isLockingFocusWithCustomLensPositionSupported
         lock.lock()
         aids.mirror = lens == .front
-        aids.plain = mode == .photo
+        aids.plain = mode == .photo && calibration == .off
         clipLevel = 0.80
         frame = nil
         backdrop = nil
         lock.unlock()
-        lastGood = currentSetup
+        if calibration == .off { lastGood = currentSetup }
         isCheckingRaw = usesRaw
         dataQueue.async { [self] in
             reducer?.reset()
             backdropMaker?.reset()
+            veilMaker?.reset()
         }
         zoom = 1
         // A new lens starts in auto.
         updateAids()
         updateLook()
+        updateFix()
         allAuto()
         updateStorage()
         isReady = true
@@ -950,7 +1063,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     // MARK: Manual controls
 
-    private func withDevice(_ change: (AVCaptureDevice) -> Void) {
+    func withDevice(_ change: (AVCaptureDevice) -> Void) {
         guard let device, (try? device.lockForConfiguration()) != nil else { return }
         change(device)
         device.unlockForConfiguration()
@@ -1284,11 +1397,11 @@ final class CameraEngine: NSObject, ObservableObject {
         lock.unlock()
     }
 
-    func latestFrame() -> (source: FrameSource, backdrop: Backdrop?, look: LookState, aids: PreviewAids)? {
+    func latestFrame() -> (source: FrameSource, backdrop: Backdrop?, fix: LensFix, look: LookState, aids: PreviewAids)? {
         lock.lock()
         defer { lock.unlock() }
         guard let frame else { return nil }
-        return (frame, backdrop, look, aids)
+        return (frame, backdrop, frameFix, look, aids)
     }
 
     /// A small log picture of the current scene, made off the main thread.
@@ -1493,6 +1606,7 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     private func shoot() {
+        guard calibration == .off else { return }
         if mode == .photo { takePhoto() } else { startRecording() }
     }
 
@@ -1553,11 +1667,19 @@ final class CameraEngine: NSObject, ObservableObject {
         }
         let isRaw = photo.isRawPhoto
         DispatchQueue.main.async { [self] in
+            // The camera cannot change until the photo is saved, so this is still the fix of the shot.
+            var repair: PhotoRepair?
+            if let photoFixer {
+                lock.lock()
+                let fix = self.fix
+                lock.unlock()
+                repair = PhotoRepair(fixer: photoFixer, fix: fix, haze: fix.uniforms.haze, enhance: usesEnhance)
+            }
             if usesPhotoLog {
                 DispatchQueue.global(qos: .userInitiated).async {
                     // ProRAW gives real log. Without it the normal photo is flattened.
-                    let flat = isRaw ? LogPhoto.make(from: data)
-                        : PhotoGrader.grade(data, table: Edits().combined(with: nil, strength: 1), strength: 1)
+                    let flat = isRaw ? LogPhoto.make(from: data, repair: repair)
+                        : PhotoGrader.grade(data, table: Edits().combined(with: nil, strength: 1), strength: 1, repair: repair)
                     self.savePhoto(flat ?? data, lutFailed: false)
                     if flat == nil { DispatchQueue.main.async { self.message = "Log did not work. The original photo was saved." } }
                 }
@@ -1569,8 +1691,13 @@ final class CameraEngine: NSObject, ObservableObject {
             let effects = isRaw || simple ? PhotoEffects()
                 : PhotoEffects(sharpen: edits[.sharpness], vignette: edits[.vignette], blur: edits[.blur])
             DispatchQueue.global(qos: .userInitiated).async {
-                guard recipe != nil || table != nil || !effects.isEmpty else { return self.savePhoto(data, lutFailed: false) }
-                let graded = PhotoGrader.grade(data, table: recipe?.table() ?? table, strength: 1, effects: effects)
+                let repairs = !isRaw && repair?.isActive == true
+                guard repairs || recipe != nil || table != nil || !effects.isEmpty else { return self.savePhoto(data, lutFailed: false) }
+                let began = Date()
+                let graded = PhotoGrader.grade(data, table: recipe?.table() ?? table, strength: 1, effects: effects,
+                                               repair: repairs ? repair : nil)
+                Diagnostics.shared.note(String(format: "photo finished in %.1f s, fix %@, enhance %@", Date().timeIntervalSince(began),
+                                               repairs ? "on" : "off", repair?.enhance == true ? "on" : "off"))
                 self.savePhoto(graded ?? data, lutFailed: graded == nil)
             }
         }
@@ -1589,7 +1716,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 id = request.placeholderForCreatedAsset?.localIdentifier
             }, completionHandler: { success, _ in
                 if success { self.setLastShot(id, isVideo: false) }
-                let text = success ? (lutFailed ? "Saved without the LUT and edits." : nil) : "The photo could not be saved."
+                let text = success ? (lutFailed ? "Saved without the LUT, edits and fixes." : nil) : "The photo could not be saved."
                 DispatchQueue.main.async { self.saveEnded(text) }
             })
         }
@@ -1641,7 +1768,12 @@ final class CameraEngine: NSObject, ObservableObject {
 
         let state = ProcessInfo.processInfo.thermalState
         let hot = state == .serious || state == .critical
-        if hot != isHot { isHot = hot }
+        if hot != isHot {
+            isHot = hot
+            lock.lock()
+            isHotForFrames = hot
+            lock.unlock()
+        }
 
         if let channel = audioOutput.connection(with: .audio)?.audioChannels.first {
             audioLevel = min(max((channel.averagePowerLevel + 50) / 50, 0), 1)
@@ -1740,11 +1872,17 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
             let source: FrameSource
             switch CVPixelBufferGetPixelFormatType(buffer) {
             case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
-                let calm = reduceNoise && processor?.isBehind == false
+                let calm = reduceNoise && processor?.isBehind == false && wallMeter?.isRunning != true
                 source = .video(buffer, calm ? reducer?.clean(buffer) : nil)
             case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: source = .normal(buffer)
             default: return
             }
+            if let wallMeter, wallMeter.isRunning {
+                wallMeter.add(source)
+                let part = wallMeter.progress
+                DispatchQueue.main.async { if case .measuring = self.calibration { self.calibration = .measuring(part) } }
+            }
+            let fix = completeFix(for: source)
             var behind: Backdrop?
             if blur > 0, !raw {
                 var clean: CleanPlanes?
@@ -1753,17 +1891,34 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
                     clean = planes
                     eightBit = false
                 }
-                behind = backdropMaker?.make(from: buffer, clean: clean, eightBit: eightBit, amount: blur, angle: angle)
+                behind = backdropMaker?.make(from: buffer, clean: clean, eightBit: eightBit, amount: blur, angle: angle, fix: fix)
             }
             lock.lock()
             frame = source
+            frameFix = fix
             backdrop = behind
             lock.unlock()
             if raw { return }
-            recorder?.append(source, backdrop: behind, look: look, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+            recorder?.append(source, backdrop: behind, fix: fix, look: look, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
         } else {
             recorder?.appendAudio(sampleBuffer)
         }
+    }
+}
+
+extension CameraEngine {
+    /// Adds the haze of this frame to the fix. Runs on dataQueue.
+    private func completeFix(for source: FrameSource) -> LensFix {
+        let behind = processor?.isBehind == true
+        lock.lock()
+        var fix = self.fix
+        if behind { lastBehind = Date() }
+        let strained = isHotForFrames || Date().timeIntervalSince(lastBehind) < 4
+        lock.unlock()
+        guard fix.uniforms.haze > 0 else { return fix }
+        fix.veil = veilMaker?.veil(for: source, every: strained ? 8 : 2)
+        if fix.veil == nil { fix.uniforms.haze = 0 }
+        return fix
     }
 }
 
@@ -1792,15 +1947,17 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
             }
             rawEmpty = 0
             let picture = (reduceNoise && processor?.isBehind == false ? reducer?.clean(developed.texture) : nil) ?? developed.texture
+            let fix = completeFix(for: .log(picture))
             lock.lock()
             frame = .log(picture)
+            frameFix = fix
             backdrop = nil
             let look = self.look
             rawArrived = true
             clipLevel = developed.clip
             if aids.zebra > 0 { aids.zebra = developed.clip }
             lock.unlock()
-            recorder?.append(.log(picture), backdrop: nil, look: look, at: time)
+            recorder?.append(.log(picture), backdrop: nil, fix: fix, look: look, at: time)
 
             rawCount += 1
             let elapsed = Date().timeIntervalSince(rawCountStart)

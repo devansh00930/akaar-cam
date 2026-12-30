@@ -5,8 +5,6 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-enum FrameProcessor { static func usesBT601(_ buffer: CVPixelBuffer) -> Bool { false } }
-
 func fail(_ text: String) -> Never { print("error: \(text)"); exit(1) }
 
 /// 1200 x 900 test photo stored sideways, like the iPhone does in portrait.

@@ -234,7 +234,7 @@ final class FrameProcessor {
     }
 
     /// Converts one frame into `output`. `completion` runs when the GPU is done.
-    func record(input: FrameSource, backdrop: Backdrop?, output: CVPixelBuffer, look: LookState,
+    func record(input: FrameSource, backdrop: Backdrop?, fix: LensFix, output: CVPixelBuffer, look: LookState,
                 completion: @escaping (Bool) -> Void) {
         guard let yOut = plane(0, of: output, cache: outputCache),
               let cOut = plane(1, of: output, cache: outputCache),
@@ -277,7 +277,11 @@ final class FrameProcessor {
         encoder.setTexture(look.lut ?? blankLUT, index: 4)
         encoder.setTexture(backdrop?.picture ?? blankPicture, index: 5)
         encoder.setTexture(backdrop?.mask ?? blankPicture, index: 6)
+        encoder.setTexture(fix.gain ?? blankPicture, index: 7)
+        encoder.setTexture(fix.veil ?? blankPicture, index: 8)
         encoder.setBytes(&u, length: MemoryLayout<FrameUniforms>.stride, index: 0)
+        var f = fix.uniforms
+        encoder.setBytes(&f, length: MemoryLayout<FixUniforms>.stride, index: 1)
         dispatch(encoder, pipeline, width: cOutTexture.width, height: cOutTexture.height)
         encoder.endEncoding()
 
@@ -286,7 +290,7 @@ final class FrameProcessor {
         if case .video(_, let clean?) = input { held = clean }
         commands.addCompletedHandler { [inputs, held] buffer in
             // Keep the buffers and their textures alive until the GPU is done.
-            withExtendedLifetime((held, output, inputs, yOut, cOut, backdrop)) {
+            withExtendedLifetime((held, output, inputs, yOut, cOut, backdrop, fix)) {
                 completion(buffer.status == .completed)
             }
         }
@@ -353,7 +357,7 @@ final class FrameProcessor {
     }
 
     /// Draws a frame to the screen.
-    func preview(input: FrameSource, backdrop: Backdrop?, look: LookState, aids: PreviewAids,
+    func preview(input: FrameSource, backdrop: Backdrop?, fix: LensFix, look: LookState, aids: PreviewAids,
                  pass: MTLRenderPassDescriptor, drawable: MTLDrawable) {
         guard unfinished < 18, let commands = commandQueue.makeCommandBuffer(),
               let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
@@ -386,11 +390,15 @@ final class FrameProcessor {
         encoder.setFragmentTexture(look.lut ?? blankLUT, index: 2)
         encoder.setFragmentTexture(backdrop?.picture ?? blankPicture, index: 3)
         encoder.setFragmentTexture(backdrop?.mask ?? blankPicture, index: 4)
+        encoder.setFragmentTexture(fix.gain ?? blankPicture, index: 5)
+        encoder.setFragmentTexture(fix.veil ?? blankPicture, index: 6)
         encoder.setFragmentBytes(&u, length: MemoryLayout<FrameUniforms>.stride, index: 0)
+        var f = fix.uniforms
+        encoder.setFragmentBytes(&f, length: MemoryLayout<FixUniforms>.stride, index: 1)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         commands.addCompletedHandler { [inputs] _ in
-            withExtendedLifetime((input, inputs, backdrop)) {}
+            withExtendedLifetime((input, inputs, backdrop, fix)) {}
         }
         commands.present(drawable)
         commit(commands)

@@ -83,10 +83,11 @@ extension SettingsSheet {
             Picker("Frame rate", selection: Binding(get: { engine.fps }, set: { engine.setFPS($0) })) {
                 ForEach(engine.availableFrameRates, id: \.self) { Text("\($0) fps").tag($0) }
             }
-            stabilizationToggle.disabled(engine.usesRaw)
+            stabilizationToggle.disabled(engine.usesRaw || (engine.stabilization && !engine.stabilizes))
             noiseToggle
         } footer: {
-            Text("Noise reduction cleans grain in low light. Turn it off for the untouched picture.")
+            Text((engine.stabilization && !engine.stabilizes ? "Stabilization is off on this lens while Spot Fix is on. " : "")
+                 + "Noise reduction cleans grain in low light. Turn it off for the untouched picture.")
         }
     }
 
@@ -132,7 +133,7 @@ extension SettingsSheet {
     }
 
     private var stabilizationToggle: some View {
-        Toggle("Stabilization", isOn: Binding(get: { engine.stabilization }, set: { engine.setStabilization($0) }))
+        Toggle("Stabilization", isOn: Binding(get: { engine.stabilizes }, set: { engine.setStabilization($0) }))
     }
 }
 

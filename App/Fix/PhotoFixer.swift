@@ -1,0 +1,210 @@
+import CoreGraphics
+import CoreImage
+import Foundation
+import Metal
+
+/// Must match PhotoUniforms in Shaders.txt
+struct PhotoUniforms {
+    var size = SIMD2<Float>(1, 1)
+    var scale = SIMD2<Float>(1, 1)
+    var spot: Float = 0
+    var haze: Float = 0
+    var isLight: Float = 0
+    var enhance: Float = 0
+    var lift: Float = 0
+    var squeeze: Float = 1
+    var detail: Float = 1
+    var sharpen: Float = 0
+    var noise: Float = 0.05
+    var black: Float = 0
+    var vibrance: Float = 0
+    var top: Float = 0
+    var width: UInt32 = 0
+    var rows: UInt32 = 0
+    var skip: UInt32 = 0
+    var unused: UInt32 = 0
+}
+
+/// What to do to a photo before a LUT touches it.
+struct PhotoRepair {
+    let fixer: PhotoFixer
+    var fix = LensFix()
+    var haze: Float = 0
+    var enhance = false
+
+    var isActive: Bool { fix.uniforms.spot > 0 || haze > 0 || enhance }
+}
+
+/// Lens fix, dehaze and finishing for full-size photos. Works in strips, so 48 MP fits into memory.
+final class PhotoFixer {
+    private let processor: FrameProcessor
+    private let pipeline: MTLComputePipelineState
+    private let blank: MTLTexture
+    private let context = CIContext(options: [.cacheIntermediates: false])
+    private static let margin = 4
+    private static let strip = 512
+
+    init(processor: FrameProcessor) throws {
+        self.processor = processor
+        pipeline = try processor.computePipeline("finishPhoto")
+        guard let blank = PhotoFixer.texture(processor.device, .rgba16Float, 1, 1, [Float16](repeating: 1, count: 4), 8) else {
+            throw ProcessorError.noMetal
+        }
+        self.blank = blank
+    }
+
+    /// `image` must not be rotated: the spots are fixed to the sensor. With `isLight` it is a RAW photo
+    /// without any tone curve and comes back as flat log.
+    func run(_ image: CIImage, repair: PhotoRepair, isLight: Bool) -> CGImage? {
+        guard let output = CGColorSpace(name: isLight ? CGColorSpace.sRGB : CGColorSpace.displayP3),
+              let input = CGColorSpace(name: isLight ? CGColorSpace.extendedLinearITUR_2020 : CGColorSpace.displayP3) else { return nil }
+        let extent = image.extent.integral
+        let width = Int(extent.width), height = Int(extent.height)
+        guard width > 16, height > 16, width < 20_000, height < 20_000 else { return nil }
+
+        var u = PhotoUniforms()
+        u.size = SIMD2(Float(width), Float(height))
+        u.scale = repair.fix.uniforms.scale
+        u.spot = repair.fix.gain == nil ? 0 : repair.fix.uniforms.spot
+        u.haze = repair.haze
+        u.isLight = isLight ? 1 : 0
+        u.enhance = repair.enhance && !isLight ? 1 : 0
+
+        // Everything that needs the whole picture is decided on a small copy.
+        var veil = blank, guide = blank
+        if u.haze > 0 || u.enhance > 0 {
+            guard var small = smallCopy(image, extent: extent, space: input, isLight: isLight) else { return nil }
+            if u.haze > 0 {
+                let haze = PhotoPlan.veil(light: small.light, width: small.width, height: small.height)
+                var pixels: [Float16] = []
+                for v in haze { pixels += [Float16(v.x), Float16(v.y), Float16(v.z), 1] }
+                veil = PhotoFixer.texture(processor.device, .rgba16Float, small.width, small.height, pixels, 8) ?? blank
+                for i in small.light.indices {
+                    let seen = max(small.light[i], SIMD3(repeating: 0))
+                    small.light[i] = seen * seen / (seen + haze[i] * u.haze + 0.00001) / (1 - u.haze)
+                }
+            }
+            if u.enhance > 0 {
+                let plan = PhotoPlan(light: small.light, width: small.width, height: small.height)
+                u.lift = plan.lift
+                u.squeeze = plan.squeeze
+                u.detail = plan.detail
+                u.sharpen = plan.sharpen
+                u.black = plan.black
+                u.vibrance = plan.vibrance
+                u.noise = noise(of: image, extent: extent, space: input)
+                // Noisy photos get less of both.
+                let calm = min(max(1.25 - u.noise * 5, 0.35), 1)
+                u.sharpen *= calm
+                u.detail = 1 + (u.detail - 1) * calm
+                var pixels: [Float16] = []
+                for v in plan.guide { pixels += [Float16(v.x), Float16(v.y)] }
+                guide = PhotoFixer.texture(processor.device, .rg16Float, small.width, small.height, pixels, 4) ?? blank
+            }
+        }
+
+        let margin = PhotoFixer.margin, strip = PhotoFixer.strip
+        let rowBytes = width * 16, outBytes = width * 8
+        guard let source = processor.device.makeBuffer(length: rowBytes * (strip + 2 * margin), options: .storageModeShared),
+              let target = processor.device.makeBuffer(length: outBytes * strip, options: .storageModeShared) else { return nil }
+        var result = Data(count: outBytes * height)
+        for top in stride(from: 0, to: height, by: strip) {
+            let rows = min(strip, height - top)
+            let above = min(margin, top), below = min(margin, height - top - rows)
+            let all = above + rows + below
+            let bounds = CGRect(x: extent.minX, y: extent.maxY - CGFloat(top + rows + below), width: extent.width, height: CGFloat(all))
+            context.render(image, toBitmap: source.contents(), rowBytes: rowBytes, bounds: bounds, format: .RGBAf, colorSpace: input)
+            u.top = Float(top)
+            u.width = UInt32(width)
+            u.rows = UInt32(all)
+            u.skip = UInt32(above)
+            guard let commands = processor.commandQueue.makeCommandBuffer(),
+                  let encoder = commands.makeComputeCommandEncoder() else { return nil }
+            encoder.setComputePipelineState(pipeline)
+            encoder.setBuffer(source, offset: 0, index: 0)
+            encoder.setBuffer(target, offset: 0, index: 1)
+            encoder.setBytes(&u, length: MemoryLayout<PhotoUniforms>.stride, index: 2)
+            encoder.setTexture(repair.fix.gain ?? blank, index: 0)
+            encoder.setTexture(veil, index: 1)
+            encoder.setTexture(guide, index: 2)
+            processor.dispatch(encoder, pipeline, width: width, height: rows)
+            encoder.endEncoding()
+            processor.commit(commands)
+            commands.waitUntilCompleted()
+            guard commands.status == .completed else { return nil }
+            result.withUnsafeMutableBytes { bytes in
+                guard let base = bytes.baseAddress else { return }
+                memcpy(base + top * outBytes, target.contents(), rows * outBytes)
+            }
+        }
+        guard let provider = CGDataProvider(data: result as CFData) else { return nil }
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)
+        return CGImage(width: width, height: height, bitsPerComponent: 16, bitsPerPixel: 64, bytesPerRow: outBytes,
+                       space: output, bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: true,
+                       intent: .defaultIntent)
+    }
+
+    private func pixels(_ image: CIImage, _ bounds: CGRect, _ space: CGColorSpace) -> [SIMD4<Float>] {
+        let width = Int(bounds.width), height = Int(bounds.height)
+        var values = [SIMD4<Float>](repeating: .zero, count: width * height)
+        values.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
+            context.render(image, toBitmap: base, rowBytes: width * 16, bounds: bounds, format: .RGBAf, colorSpace: space)
+        }
+        return values
+    }
+
+    private func smallCopy(_ image: CIImage, extent: CGRect, space: CGColorSpace,
+                           isLight: Bool) -> (light: [SIMD3<Float>], width: Int, height: Int)? {
+        let factor = min(1, 320 / max(extent.width, extent.height))
+        let moved = image.clampedToExtent()
+            .transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
+            .applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: factor, kCIInputAspectRatioKey: 1.0])
+        let width = max(8, Int(extent.width * factor)), height = max(8, Int(extent.height * factor))
+        let values = pixels(moved, CGRect(x: 0, y: 0, width: width, height: height), space)
+        let light = values.map { v -> SIMD3<Float> in
+            let c = SIMD3(v.x, v.y, v.z)
+            if isLight { return max(c, SIMD3(repeating: 0)) }
+            let n = min(max(c, SIMD3(repeating: 0)), SIMD3(repeating: 1))
+            return SIMD3(PhotoPlan.light(n.x), PhotoPlan.light(n.y), PhotoPlan.light(n.z))
+        }
+        return (light, width, height)
+    }
+
+    /// Usual difference of neighbouring pixels, in stops, from nine small squares. The calmest ones count.
+    private func noise(of image: CIImage, extent: CGRect, space: CGColorSpace) -> Float {
+        let side = 64
+        var found: [Float] = []
+        for j in 0..<3 {
+            for i in 0..<3 {
+                let x = (extent.minX + extent.width * (0.2 + 0.3 * CGFloat(i))).rounded(), y = (extent.minY + extent.height * (0.2 + 0.3 * CGFloat(j))).rounded()
+                let values = pixels(image, CGRect(x: x, y: y, width: CGFloat(side), height: CGFloat(side)), space).map { v in
+                    log2(max(PhotoPlan.light(min(max(0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z, 0), 1)), 0.0004))
+                }
+                var off: [Float] = []
+                for y in 1..<(side - 1) {
+                    for x in 1..<(side - 1) {
+                        let k = y * side + x
+                        off.append(abs(values[k] - (values[k - 1] + values[k + 1] + values[k - side] + values[k + side]) / 4))
+                    }
+                }
+                off.sort()
+                found.append(off[off.count / 2] * 1.4826)
+            }
+        }
+        found.sort()
+        return min(max(found[2], 0.012), 0.3)
+    }
+
+    private static func texture<T>(_ device: MTLDevice, _ format: MTLPixelFormat, _ width: Int, _ height: Int,
+                                   _ pixels: [T], _ bytes: Int) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor()
+        descriptor.pixelFormat = format
+        descriptor.width = width
+        descriptor.height = height
+        descriptor.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+        texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: pixels, bytesPerRow: width * bytes)
+        return texture
+    }
+}

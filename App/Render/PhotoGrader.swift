@@ -41,10 +41,18 @@ enum PhotoGrader {
         return values
     }
 
-    static func grade(_ photo: Data, table: LUTTable?, strength: Float, effects: PhotoEffects = PhotoEffects()) -> Data? {
+    static func grade(_ photo: Data, table: LUTTable?, strength: Float, effects: PhotoEffects = PhotoEffects(),
+                      repair: PhotoRepair? = nil) -> Data? {
         autoreleasepool {
-            guard let image = CIImage(data: photo, options: [.applyOrientationProperty: true]),
+            guard var image = CIImage(data: photo, options: [.applyOrientationProperty: true]),
                   let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+            let properties = image.properties
+            // The lens fix comes first and works on the picture as the sensor sees it.
+            if let repair, repair.isActive {
+                guard let plain = CIImage(data: photo), let fixed = repair.fixer.run(plain, repair: repair, isLight: false) else { return nil }
+                let turn = (plain.properties[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 1
+                image = CIImage(cgImage: fixed).oriented(CGImagePropertyOrientation(rawValue: turn) ?? .up)
+            }
             var output = image
             if effects.blur > 0 { output = blurBackground(output, amount: effects.blur) }
             if effects.sharpen > 0 {
@@ -63,9 +71,16 @@ enum PhotoGrader {
                 guard let graded = filter.outputImage else { return nil }
                 output = graded
             }
-            guard let rendered = context.createCGImage(output, from: image.extent, format: .RGBA8, colorSpace: space),
-                  let picture = opaque(rendered, space: space) else { return nil }
-            return write(picture, properties: cleaned(image.properties))
+            // LUTs are made for sRGB. Without one the photo keeps the wider colours of the iPhone.
+            let target = table == nil ? CGColorSpace(name: CGColorSpace.displayP3) ?? space : space
+            guard let rendered = context.createCGImage(output, from: image.extent, format: .RGBA8, colorSpace: target),
+                  let picture = opaque(rendered, space: target) else { return nil }
+            // The HDR layer makes bright parts glow on the iPhone screen. It only fits a photo that still looks the same.
+            if table == nil, effects.blur == 0, let glow = HDRLayer(photo),
+               let result = write(picture, properties: cleaned(properties, notes: glow.notes), glow: glow), glow.isGood(in: result) {
+                return result
+            }
+            return write(picture, properties: cleaned(properties))
         }
     }
 
@@ -127,7 +142,8 @@ enum PhotoGrader {
 
     /// Keeps camera details, date and place. Apple's private notes describe the HDR layer of the
     /// original photo. That layer is gone after grading, and Photos shows a black picture if the notes stay.
-    static func cleaned(_ all: [String: Any]) -> [String: Any] {
+    /// `notes` are given only when the HDR layer is written too.
+    static func cleaned(_ all: [String: Any], notes: [String: Any]? = nil) -> [String: Any] {
         var kept: [String: Any] = [:]
         for key in [kCGImagePropertyExifDictionary, kCGImagePropertyTIFFDictionary, kCGImagePropertyGPSDictionary] {
             kept[key as String] = all[key as String]
@@ -137,18 +153,80 @@ enum PhotoGrader {
             tiff[kCGImagePropertyTIFFOrientation as String] = 1
             kept[kCGImagePropertyTIFFDictionary as String] = tiff
         }
+        if let notes { kept[kCGImagePropertyMakerAppleDictionary as String] = notes }
         kept[kCGImagePropertyOrientation as String] = 1
         kept[kCGImageDestinationLossyCompressionQuality as String] = 0.92
         return kept
     }
 
-    private static func write(_ image: CGImage, properties: [String: Any]) -> Data? {
+    private static func write(_ image: CGImage, properties: [String: Any], glow: HDRLayer? = nil) -> Data? {
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, UTType.heic.identifier as CFString, 1, nil) else {
             return nil
         }
         CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+        if let glow { CGImageDestinationAddAuxiliaryDataInfo(destination, kCGImageAuxiliaryDataTypeHDRGainMap, glow.info as CFDictionary) }
         guard CGImageDestinationFinalize(destination) else { return nil }
         return data as Data
+    }
+}
+
+/// The HDR layer of an iPhone photo, turned upright like the finished picture.
+struct HDRLayer {
+    let info: [String: Any]
+    let notes: [String: Any]
+    private static let context = CIContext(options: [.workingColorSpace: NSNull(), .cacheIntermediates: false])
+
+    init?(_ photo: Data) {
+        guard let source = CGImageSourceCreateWithData(photo as CFData, nil),
+              let old = CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeHDRGainMap) as? [String: Any],
+              let bytes = old[kCGImageAuxiliaryDataInfoData as String] as? Data,
+              let shape = old[kCGImageAuxiliaryDataInfoDataDescription as String] as? [String: Any],
+              let width = shape[kCGImagePropertyWidth as String] as? Int, let height = shape[kCGImagePropertyHeight as String] as? Int,
+              let row = shape[kCGImagePropertyBytesPerRow as String] as? Int, bytes.count >= row * height, width <= row,
+              (shape[kCGImagePropertyPixelFormat as String] as? NSNumber)?.uint32Value == kCVPixelFormatType_OneComponent8,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+              let all = properties[kCGImagePropertyMakerAppleDictionary as String] as? [String: Any] else { return nil }
+        // Only the two numbers that say how bright the layer is.
+        let kept = all.filter { $0.key == "33" || $0.key == "48" }
+        guard kept.count == 2 else { return nil }
+        notes = kept
+        let turn = (properties[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 1
+        let layer = CIImage(bitmapData: bytes, bytesPerRow: row, size: CGSize(width: width, height: height), format: .L8, colorSpace: nil)
+            .oriented(CGImagePropertyOrientation(rawValue: turn) ?? .up)
+        let extent = layer.extent.integral
+        let newRow = (Int(extent.width) + 63) / 64 * 64
+        var turned = Data(count: newRow * Int(extent.height))
+        turned.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
+            HDRLayer.context.render(layer, toBitmap: base, rowBytes: newRow, bounds: extent, format: .L8, colorSpace: nil)
+        }
+        var next: [String: Any] = [
+            kCGImageAuxiliaryDataInfoData as String: turned,
+            kCGImageAuxiliaryDataInfoDataDescription as String: [
+                kCGImagePropertyPixelFormat as String: Int(kCVPixelFormatType_OneComponent8),
+                kCGImagePropertyWidth as String: Int(extent.width),
+                kCGImagePropertyHeight as String: Int(extent.height),
+                kCGImagePropertyBytesPerRow as String: newRow
+            ] as [String: Any]
+        ]
+        if let more = old[kCGImageAuxiliaryDataInfoMetadata as String] { next[kCGImageAuxiliaryDataInfoMetadata as String] = more }
+        info = next
+    }
+
+    /// Opens the finished file like Photos does. In HDR it must not be darker than without the layer.
+    func isGood(in photo: Data) -> Bool {
+        func level(_ options: [CIImageOption: Any]) -> Float? {
+            guard let image = CIImage(data: photo, options: options), image.extent.width > 0 else { return nil }
+            var pixel = [Float](repeating: 0, count: 4)
+            CIContext().render(image.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: image.extent)]),
+                               toBitmap: &pixel, rowBytes: 16, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBAf,
+                               colorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB))
+            return pixel[1]
+        }
+        guard let source = CGImageSourceCreateWithData(photo as CFData, nil),
+              CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil,
+              let plain = level([:]), let bright = level([.expandToHDR: true]) else { return false }
+        return bright >= plain * 0.95
     }
 }

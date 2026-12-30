@@ -7,7 +7,10 @@ import Metal
 let processor = try FrameProcessor()
 let reducer = try NoiseReducer(processor: processor)
 let backdrops = try BackdropMaker(processor: processor)
+let veils = try VeilMaker(processor: processor)
 let context = CIContext()
+let map = SpotMap(width: 256, height: 192, gains: [Float](repeating: 1.05, count: 256 * 192 * 3), fieldOfView: 70, spots: [], date: Date())
+let gain = processor.gainTexture(map)
 let photo = CIImage(contentsOf: URL(fileURLWithPath: "tools/tests/person.jpg"))!.oriented(.left)
 let place = photo.transformed(by: CGAffineTransform(translationX: -photo.extent.minX, y: -photo.extent.minY))
     .transformed(by: CGAffineTransform(scaleX: 3840 / photo.extent.width, y: 3840 / photo.extent.width))
@@ -56,7 +59,7 @@ func spread(_ v: [Float]) -> Float {
 
 let frames = (0..<6).map { camera(UInt64($0 + 3)) }
 var bad = false
-for (name, calm, blur) in [("plain", false, false), ("noise reduction", true, false), ("noise reduction + blur", true, true)] {
+for (name, calm, blur) in [("plain", false, false), ("noise reduction", true, false), ("noise reduction + fix", true, false), ("noise reduction + blur + fix", true, true)] {
     reducer.reset(); backdrops.reset()
     let done = DispatchGroup()
     var look = LookState()
@@ -66,11 +69,17 @@ for (name, calm, blur) in [("plain", false, false), ("noise reduction", true, fa
     for i in 0..<48 {
         let input = frames[i % 6]
         let clean = calm ? reducer.clean(input) : nil
-        let backdrop = blur ? backdrops.make(from: input, clean: clean, eightBit: false, amount: 0.6, angle: 90) : nil
+        var fix = LensFix()
+        if name.hasSuffix("fix") {
+            fix.gain = gain
+            fix.uniforms = FixUniforms(scale: SIMD2(1, 0.75), spot: 1, haze: hazePart(0.25))
+            fix.veil = veils.veil(for: .video(input, clean), every: 2)
+        }
+        let backdrop = blur ? backdrops.make(from: input, clean: clean, eightBit: false, amount: 0.6, angle: 90, fix: fix) : nil
         if backdrop != nil { found += 1 }
         let output = buffer()
         done.enter()
-        processor.record(input: .video(input, clean), backdrop: backdrop, output: output, look: look) { ok in
+        processor.record(input: .video(input, clean), backdrop: backdrop, fix: fix, output: output, look: look) { ok in
             if !ok { bad = true }
             done.leave()
         }
@@ -87,7 +96,7 @@ for (name, calm, blur) in [("plain", false, false), ("noise reduction", true, fa
     let change = zip(v, luma(before!)).map { $0 - $1 }
     print(name, String(format: "| %.1f ms per frame | level %.0f | noise %.2f", each, v.reduce(0, +) / 400, spread(change) / 1.414),
           "| frames with blur", found, "| most jobs waiting", peak, "| left", processor.unfinished, "|", reducer.summary)
-    if name == "noise reduction + blur", let image = CIContext().jpegRepresentation(
+    if blur, let image = CIContext().jpegRepresentation(
         of: CIImage(cvPixelBuffer: last!).transformed(by: CGAffineTransform(scaleX: 0.2, y: 0.2)),
         colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [:]) {
         try image.write(to: URL(fileURLWithPath: "build/test/person_load.jpg"))

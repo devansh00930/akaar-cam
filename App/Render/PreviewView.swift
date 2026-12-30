@@ -61,14 +61,23 @@ struct PreviewView: UIViewRepresentable {
             if gesture.state == .changed { engine.setZoomLevel(startZoom * gesture.scale) }
         }
 
+        /// While the phone is hot or late, the preview draws fewer and smaller frames. The recording keeps its size.
+        private func adapt(_ view: MTKView) {
+            let strained = engine.isStrained
+            let rate = strained ? 15 : 30, scale = strained ? UIScreen.main.scale / 2 : UIScreen.main.scale
+            if view.preferredFramesPerSecond != rate { view.preferredFramesPerSecond = rate }
+            if view.contentScaleFactor != scale { view.contentScaleFactor = scale }
+        }
+
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
         func draw(in view: MTKView) {
+            adapt(view)
             guard let processor = engine.processor,
                   let frame = engine.latestFrame(),
                   let pass = view.currentRenderPassDescriptor,
                   let drawable = view.currentDrawable else { return }
-            processor.preview(input: frame.source, backdrop: frame.backdrop, look: frame.look, aids: frame.aids,
+            processor.preview(input: frame.source, backdrop: frame.backdrop, fix: frame.fix, look: frame.look, aids: frame.aids,
                               pass: pass, drawable: drawable)
         }
     }

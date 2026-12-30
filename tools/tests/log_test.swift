@@ -4,10 +4,15 @@ import CoreVideo
 import Foundation
 import ImageIO
 
-enum FrameProcessor { static func usesBT601(_ buffer: CVPixelBuffer) -> Bool { false } }
-
+let processor = try FrameProcessor()
+let fixer = try PhotoFixer(processor: processor)
+/// A spot map that changes nothing, so the photo goes through the lens fix and must come out the same.
+var fix = LensFix()
+fix.gain = processor.gainTexture(SpotMap(width: 2, height: 2, gains: [Float](repeating: 1, count: 12), fieldOfView: 70, spots: [], date: Date()))
+fix.uniforms.spot = 1
 let dng = try Data(contentsOf: URL(fileURLWithPath: "build/test/patches.dng"))
-guard let result = LogPhoto.make(from: dng), let source = CGImageSourceCreateWithData(result as CFData, nil),
+for (name, repair) in [("plain", nil), ("lens fix", PhotoRepair(fixer: fixer, fix: fix))] as [(String, PhotoRepair?)] {
+guard let result = LogPhoto.make(from: dng, repair: repair), let source = CGImageSourceCreateWithData(result as CFData, nil),
       let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
       let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] else { print("error: no log photo"); exit(1) }
 print("size", image.width, image.height, "| bits", image.bitsPerComponent, "| depth", info["Depth"] ?? "-", "| HasAlpha", info["HasAlpha"] ?? "-",
@@ -35,4 +40,5 @@ for (index, c) in patches.enumerated() {
     worst = max(worst, off)
     print("light", c, "| log", got.map { String(format: "%.3f", $0) }, "wanted", wide.map { String(format: "%.3f", $0) })
 }
-print(String(format: "worst %.3f", worst), worst < 0.03 && image.width == 384 ? "LOG PHOTO OK" : "LOG PHOTO OFF")
+print(name, String(format: "worst %.3f", worst), worst < 0.03 && image.width == 384 ? "LOG PHOTO OK" : "LOG PHOTO OFF")
+}

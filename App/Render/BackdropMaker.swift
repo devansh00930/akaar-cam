@@ -57,7 +57,8 @@ final class BackdropMaker {
     }
 
     /// `amount` 0...1
-    func make(from buffer: CVPixelBuffer, clean: CleanPlanes?, eightBit: Bool, amount: Float, angle: Int) -> Backdrop? {
+    func make(from buffer: CVPixelBuffer, clean: CleanPlanes?, eightBit: Bool, amount: Float, angle: Int,
+              fix: LensFix = LensFix()) -> Backdrop? {
         var held: [CVMetalTexture] = []
         var y = clean?.y, c = clean?.c
         if clean == nil {
@@ -96,10 +97,15 @@ final class BackdropMaker {
             encoder.setComputePipelineState(pipeline)
             for (index, item) in textures.enumerated() where item != nil { encoder.setTexture(item, index: index) }
             encoder.setBytes(&u, length: MemoryLayout<BackdropUniforms>.stride, index: 0)
+            // The blurred background gets the same lens fix as the sharp person.
+            encoder.setTexture(fix.gain ?? mask, index: 4)
+            encoder.setTexture(fix.veil ?? mask, index: 5)
+            var f = fix.uniforms
+            encoder.setBytes(&f, length: MemoryLayout<FixUniforms>.stride, index: 1)
             processor.dispatch(encoder, pipeline, width: width, height: height)
             encoder.endEncoding()
         }
-        commands.addCompletedHandler { _ in withExtendedLifetime((buffer, held)) {} }
+        commands.addCompletedHandler { _ in withExtendedLifetime((buffer, held, fix)) {} }
         processor.commit(commands)
         return Backdrop(picture: out, mask: mask, turn: turn, strength: fade * min(1, amount * 6))
     }

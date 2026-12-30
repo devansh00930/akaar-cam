@@ -20,8 +20,8 @@ jobs:
 
       - name: Check photo grading
         run: |
-          mkdir -p build/test && cp tools/tests/photo_test.swift build/test/main.swift
-          swiftc -O build/test/main.swift App/Render/PhotoGrader.swift App/LUT/Thumbnails.swift -o build/test/photo
+          mkdir -p build/test && cp tools/tests/photo_test.swift build/test/main.swift && cp App/Resources/Shaders.txt build/test/
+          swiftc -O build/test/main.swift App/Render/FrameProcessor.swift App/Render/NoiseReducer.swift App/Render/BackdropMaker.swift App/Render/PersonMask.swift App/Render/RawDeveloper.swift App/Render/ColorMath.swift App/Render/PhotoGrader.swift App/Render/LogPhoto.swift App/LUT/Thumbnails.swift App/LUT/Edits.swift App/Fix/*.swift -o build/test/photo
           ./build/test/photo
 
       - name: Create Xcode project
@@ -68,7 +68,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v1.5-build${{ github.run_number }}"
+          TAG="v1.6-build${{ github.run_number }}"
           gh release create "$TAG" AkaarCam.ipa --target "$GITHUB_SHA" \
-            --title "Akaar Cam 1.5 (build ${{ github.run_number }})" \
+            --title "Akaar Cam 1.6 (build ${{ github.run_number }})" \
             --notes "Install AkaarCam.ipa with Sideloadly. Steps are in the README."

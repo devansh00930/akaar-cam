@@ -7,7 +7,7 @@ import ImageIO
 enum LogPhoto {
     private static let context = CIContext(options: [.cacheIntermediates: false])
 
-    static func make(from dng: Data) -> Data? {
+    static func make(from dng: Data, repair: PhotoRepair? = nil) -> Data? {
         autoreleasepool {
             guard let filter = CIRAWFilter(imageData: dng, identifierHint: "com.adobe.raw-image") else { return nil }
             // Everything that makes a finished picture is turned off, only scene light is left.
@@ -17,8 +17,14 @@ enum LogPhoto {
             filter.extendedDynamicRangeAmount = 2
             if filter.isLocalToneMapSupported { filter.localToneMapAmount = 0 }
             if filter.isContrastSupported { filter.contrastAmount = 0 }
+            if let repair, repair.isActive {
+                let turn = filter.orientation
+                filter.orientation = .up
+                guard let image = filter.outputImage, let picture = repair.fixer.run(image, repair: repair, isLight: true) else { return nil }
+                return write(CIImage(cgImage: picture).oriented(turn), properties: filter.properties)
+            }
             guard let image = filter.outputImage, let picture = encode(image) else { return nil }
-            return write(picture, properties: filter.properties)
+            return write(CIImage(cgImage: picture), properties: filter.properties)
         }
     }
 
@@ -74,11 +80,11 @@ enum LogPhoto {
                        intent: .defaultIntent)
     }
 
-    private static func write(_ picture: CGImage, properties: [AnyHashable: Any]) -> Data? {
+    private static func write(_ picture: CIImage, properties: [AnyHashable: Any]) -> Data? {
         guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         var all: [String: Any] = [:]
         for (key, value) in properties { if let key = key as? String { all[key] = value } }
-        let image = CIImage(cgImage: picture).settingProperties(PhotoGrader.cleaned(all))
+        let image = picture.settingProperties(PhotoGrader.cleaned(all))
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         return try? context.heif10Representation(of: image, colorSpace: space, options: [quality: 0.95])
     }

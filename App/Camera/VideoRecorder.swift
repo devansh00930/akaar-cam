@@ -136,7 +136,7 @@ final class VideoRecorder {
     }
 
     /// Changes to the LUT and edits during a take are recorded as they are seen.
-    func append(_ input: FrameSource, backdrop: Backdrop?, look: LookState, at time: CMTime) {
+    func append(_ input: FrameSource, backdrop: Backdrop?, fix: LensFix, look: LookState, at time: CMTime) {
         guard !stopped, writer.status == .writing else { return }
         if startTime == nil {
             writer.startSession(atSourceTime: time)
@@ -180,7 +180,7 @@ final class VideoRecorder {
         lastPicked = time
         framesInFlight += 1
         pending.enter()
-        processor.record(input: input, backdrop: backdrop, output: output, look: settings.savesLook ? look : LookState()) { [self] success in
+        processor.record(input: input, backdrop: backdrop, fix: fix, output: output, look: settings.savesLook ? look : LookState()) { [self] success in
             queue.async { [self] in
                 framesInFlight -= 1
                 if !success {

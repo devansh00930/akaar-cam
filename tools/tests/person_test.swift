@@ -4,8 +4,6 @@ import CoreVideo
 import Foundation
 import ImageIO
 
-enum FrameProcessor { static func usesBT601(_ buffer: CVPixelBuffer) -> Bool { false } }
-
 let context = CIContext()
 let photo = CIImage(contentsOf: URL(fileURLWithPath: "tools/tests/person.jpg"))!
 let folder = URL(fileURLWithPath: "build/test")
