@@ -145,7 +145,7 @@ AIFinisher.step = {
     clock = Date()
 }
 setbuf(stdout, nil)
-for width in [3024.0, 6048.0] {
+for width in [3024.0, 6048.0] {     // finished by the arithmetic of makePicture
     let large = try autoreleasepool { () -> Data in
         jpeg(moved(person.transformed(by: CGAffineTransform(scaleX: width / person.extent.width, y: width / person.extent.width))))
     }

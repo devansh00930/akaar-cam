@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import CoreImage
 import CoreML
@@ -168,26 +169,66 @@ final class AIFinisher {
 
     // MARK: Detail
 
+    /// A stored picture for reading, colours 0...1.
+    private struct Pixels {
+        let base: UnsafeMutableRawPointer
+        let row: Int, width: Int, height: Int, isHalf: Bool
+
+        init(_ buffer: CVPixelBuffer) {
+            base = CVPixelBufferGetBaseAddress(buffer)!
+            row = CVPixelBufferGetBytesPerRow(buffer)
+            width = CVPixelBufferGetWidth(buffer)
+            height = CVPixelBufferGetHeight(buffer)
+            isHalf = CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_64RGBAHalf
+        }
+
+        /// Copies a part. Outside of the picture its edge goes on.
+        func copy(left: Int, top: Int, size w: Int, _ h: Int, to out: UnsafeMutablePointer<SIMD4<Float>>) {
+            DispatchQueue.concurrentPerform(iterations: h) { y in
+                let line = base + min(max(top + y, 0), height - 1) * row, to = out + y * w
+                if isHalf {
+                    let from = line.assumingMemoryBound(to: SIMD4<Float16>.self)
+                    for x in 0..<w { to[x] = SIMD4<Float>(from[min(max(left + x, 0), width - 1)]).clamped(lowerBound: .zero, upperBound: .one) }
+                } else {
+                    let from = line.assumingMemoryBound(to: SIMD4<UInt8>.self)
+                    for x in 0..<w {
+                        let c = SIMD4<Float>(from[min(max(left + x, 0), width - 1)]) / 255
+                        to[x] = SIMD4(c.z, c.y, c.x, 1)
+                    }
+                }
+            }
+        }
+    }
+
     /// The photo in twice the size (a large one keeps its size), with the AI's detail and colours.
+    /// Everything after the model is plain arithmetic: Core Image without the graphics chip is much slower.
     private func makePicture(_ photo: CIImage, isLarge: Bool, model name: String, amount: CGFloat, insight: PhotoInsight, cube: [Float]?,
                              isPaused: () -> Bool, progress: (Double) -> Void) throws -> CGImage {
-        guard let source = isLarge ? stored(scaled(photo, by: 0.5), isExact: true) : photo else { throw AIError.failed }
-        let base = isLarge ? photo : scaled(photo, by: 2)
-        let width = Int(source.extent.width), height = Int(source.extent.height)
-        let t = AIFinisher.tile, p = AIFinisher.margin, step = t - 2 * p
-        let row = width * 2 * 4
-        let mask = amount > 0 ? self.mask(insight, amount: amount, size: CGSize(width: width * 2, height: height * 2)) : nil
-        var colours: CIFilter?
-        if let cube {
-            guard let filter = CIFilter(name: "CIColorCubeWithColorSpace") else { throw AIError.failed }
-            filter.setValue(AIFinisher.cubeSize, forKey: "inputCubeDimension")
-            filter.setValue(cube.withUnsafeBufferPointer { Data(buffer: $0) }, forKey: "inputCubeData")
-            filter.setValue(space, forKey: "inputColorSpace")
-            colours = filter
+        guard let full = photo.pixelBuffer else { throw AIError.failed }
+        var half = full
+        if isLarge {
+            guard let small = stored(scaled(photo, by: 0.5), isExact: true)?.pixelBuffer else { throw AIError.failed }
+            half = small
         }
+        CVPixelBufferLockBaseAddress(full, .readOnly)
+        CVPixelBufferLockBaseAddress(half, .readOnly)
+        defer {
+            CVPixelBufferUnlockBaseAddress(half, .readOnly)
+            CVPixelBufferUnlockBaseAddress(full, .readOnly)
+        }
+        let large = Pixels(full), source = Pixels(half)
+        let width = source.width, height = source.height
+        let t = AIFinisher.tile, p = AIFinisher.margin, step = t - 2 * p, side = t * 2
+        let row = width * 2 * 4
+        let mask = amount > 0 ? self.mask(insight, amount: Float(amount), width: width, height: height) : nil
         guard width > 0, height > 0, let pixels = malloc(row * height * 2) else { throw AIError.failed }
         let result = Data(bytesNoCopy: pixels, count: row * height * 2, deallocator: .free)     // frees the pixels in every case
-        let endless = source.clampedToExtent()
+        let picture = pixels.assumingMemoryBound(to: SIMD4<UInt8>.self)
+        let small = UnsafeMutablePointer<SIMD4<Float>>.allocate(capacity: t * t), base = UnsafeMutablePointer<SIMD4<Float>>.allocate(capacity: side * side)
+        defer {
+            small.deallocate()
+            base.deallocate()
+        }
         var made: CVPixelBuffer?
         CVPixelBufferCreate(nil, t, t, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [String: Any]()] as CFDictionary, &made)
         guard let input = made else { throw AIError.failed }
@@ -197,26 +238,53 @@ final class AIFinisher {
                 progress((Double(top / step) + Double(left) / Double(width)) / Double((height + step - 1) / step) * 0.9 + 0.05)
                 try autoreleasepool {
                     let columns = min(step, width - left), rows = min(step, height - top)
-                    // Core Image counts from the bottom, the result from the top.
-                    let place = CGRect(x: left * 2, y: (height - top - rows) * 2, width: columns * 2, height: rows * 2)
-                    var part = base.cropped(to: place)
-                    if let mask {
-                        // The zero point of the picture is also the corner of the buffer, so the picture is moved and not the frame.
-                        let moved = endless.transformed(by: CGAffineTransform(translationX: CGFloat(p - left), y: CGFloat(top - p + t - height)))
-                        context.render(moved, to: input, bounds: CGRect(x: 0, y: 0, width: t, height: t), colorSpace: space)
+                    source.copy(left: left - p, top: top - p, size: t, t, to: small)
+                    if isLarge {
+                        large.copy(left: 2 * (left - p), top: 2 * (top - p), size: side, side, to: base)
+                    } else {
+                        var from = vImage_Buffer(data: small, height: UInt(t), width: UInt(t), rowBytes: t * 16)
+                        var to = vImage_Buffer(data: base, height: UInt(side), width: UInt(side), rowBytes: side * 16)
+                        guard vImageScale_ARGBFFFF(&from, &to, nil, vImage_Flags(kvImageHighQualityResampling | kvImageEdgeExtend)) == kvImageNoError else {
+                            throw AIError.failed
+                        }
+                    }
+                    var detail: CVPixelBuffer?
+                    if mask != nil {
+                        CVPixelBufferLockBaseAddress(input, [])
+                        let to = CVPixelBufferGetBaseAddress(input)!, toRow = CVPixelBufferGetBytesPerRow(input)
+                        for y in 0..<t {
+                            let line = (to + y * toRow).assumingMemoryBound(to: SIMD4<UInt8>.self)
+                            for x in 0..<t {
+                                let c = small[y * t + x] * 255 + 0.5
+                                line[x] = SIMD4(UInt8(c.z), UInt8(c.y), UInt8(c.x), 255)
+                            }
+                        }
+                        CVPixelBufferUnlockBaseAddress(input, [])
                         let features = try MLDictionaryFeatureProvider(dictionary: ["photo": MLFeatureValue(pixelBuffer: input)])
-                        guard let output = try predict(name, features).featureValue(for: "detail")?.imageBufferValue else { throw AIError.failed }
-                        let detail = CIImage(cvPixelBuffer: output, options: [.colorSpace: space])
-                            .transformed(by: CGAffineTransform(translationX: CGFloat(2 * (left - p)), y: CGFloat(2 * (height - top + p - t))))
-                            .cropped(to: place)
-                        part = detail.applyingFilter("CIBlendWithMask", parameters: [
-                            kCIInputBackgroundImageKey: part, kCIInputMaskImageKey: mask.cropped(to: place)]).cropped(to: place)
+                        guard let output = try predict(name, features).featureValue(for: "detail")?.imageBufferValue,
+                              CVPixelBufferGetPixelFormatType(output) == kCVPixelFormatType_32BGRA else { throw AIError.failed }
+                        CVPixelBufferLockBaseAddress(output, .readOnly)
+                        detail = output
                     }
-                    if let colours {
-                        colours.setValue(part, forKey: kCIInputImageKey)
-                        part = colours.outputImage ?? part
+                    defer { if let detail { CVPixelBufferUnlockBaseAddress(detail, .readOnly) } }
+                    let seen = detail.flatMap { CVPixelBufferGetBaseAddress($0) }, seenRow = detail.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
+                    (cube ?? []).withUnsafeBufferPointer { colours in
+                        DispatchQueue.concurrentPerform(iterations: rows * 2) { y in
+                            let from = base + (y + 2 * p) * side + 2 * p, to = picture + (top * 2 + y) * width * 2 + left * 2
+                            let line = seen.map { ($0 + (y + 2 * p) * seenRow).assumingMemoryBound(to: SIMD4<UInt8>.self) + 2 * p }
+                            for x in 0..<(columns * 2) {
+                                var c = from[x]
+                                if let line, let mask {
+                                    let d = SIMD4<Float>(line[x]) / 255
+                                    c += (SIMD4(d.z, d.y, d.x, 1) - c) * mask.at(left * 2 + x, top * 2 + y)
+                                }
+                                c.clamp(lowerBound: .zero, upperBound: .one)
+                                if let table = colours.baseAddress { c = AIFinisher.look(up: c, table) }
+                                c = c * 255 + 0.5
+                                to[x] = SIMD4(UInt8(c.x), UInt8(c.y), UInt8(c.z), 255)
+                            }
+                        }
                     }
-                    context.render(part, toBitmap: pixels + top * 2 * row + left * 8, rowBytes: row, bounds: place, format: .RGBA8, colorSpace: space)
                 }
             }
         }
@@ -227,24 +295,60 @@ final class AIFinisher {
         return image
     }
 
-    /// White where the AI's detail is used. Text is left out, faces get a little less.
-    private func mask(_ insight: PhotoInsight, amount: CGFloat, size: CGSize) -> CIImage? {
-        let width = 512, height = max(16, Int(512 * size.height / size.width))
-        guard let grey = CGColorSpace(name: CGColorSpace.linearGray),
-              let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: grey,
-                                     bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
-        func fill(_ box: CGRect, grow: CGFloat, _ value: CGFloat) {
-            let r = CGRect(x: box.minX * CGFloat(width), y: box.minY * CGFloat(height), width: box.width * CGFloat(width), height: box.height * CGFloat(height))
-            canvas.setFillColor(gray: value, alpha: 1)
-            canvas.fill(r.insetBy(dx: -grow, dy: -grow))
+    /// One colour through the finished cube, between its points.
+    @inline(__always) private static func look(up c: SIMD4<Float>, _ table: UnsafePointer<Float>) -> SIMD4<Float> {
+        let n = cubeSize, p = c * Float(n - 1)
+        let r = min(Int(p.x), n - 2), g = min(Int(p.y), n - 2), b = min(Int(p.z), n - 2)
+        let f = SIMD3(p.x - Float(r), p.y - Float(g), p.z - Float(b))
+        return UnsafeRawPointer(table).withMemoryRebound(to: SIMD4<Float>.self, capacity: n * n * n) { t in
+            let at = (b * n + g) * n + r, up = n * n
+            let low0 = t[at] + (t[at + 1] - t[at]) * f.x, low1 = t[at + n] + (t[at + n + 1] - t[at + n]) * f.x
+            let high0 = t[at + up] + (t[at + up + 1] - t[at + up]) * f.x
+            let high1 = t[at + up + n] + (t[at + up + n + 1] - t[at + up + n]) * f.x
+            let low = low0 + (low1 - low0) * f.y, high = high0 + (high1 - high0) * f.y
+            return low + (high - low) * f.z
         }
-        fill(CGRect(x: 0, y: 0, width: 1, height: 1), grow: 0, amount)
+    }
+
+    /// How much of the AI's detail is used, on a small grid from the top.
+    private struct Mask {
+        let values: [Float], width: Int, height: Int, stepX: Float, stepY: Float
+
+        @inline(__always) func at(_ x: Int, _ y: Int) -> Float {
+            let u = min(max((Float(x) + 0.5) * stepX - 0.5, 0), Float(width - 1)), v = min(max((Float(y) + 0.5) * stepY - 0.5, 0), Float(height - 1))
+            let i = min(Int(u), width - 2), j = min(Int(v), height - 2), fx = u - Float(i), fy = v - Float(j)
+            return values.withUnsafeBufferPointer { p in
+                let k = j * width + i
+                let top = p[k] + (p[k + 1] - p[k]) * fx, low = p[k + width] + (p[k + width + 1] - p[k + width]) * fx
+                return top + (low - top) * fy
+            }
+        }
+    }
+
+    /// Text is left out, faces get a little less.
+    private func mask(_ insight: PhotoInsight, amount: Float, width: Int, height: Int) -> Mask {
+        let w = 512, h = max(16, 512 * height / width)
+        var values = [Float](repeating: amount, count: w * h)
+        func fill(_ box: CGRect, grow: Int, _ value: Float) {
+            // Vision counts from the bottom.
+            let left = max(Int(box.minX * CGFloat(w)) - grow, 0), right = min(Int(box.maxX * CGFloat(w)) + grow, w - 1)
+            let top = max(Int((1 - box.maxY) * CGFloat(h)) - grow, 0), bottom = min(Int((1 - box.minY) * CGFloat(h)) + grow, h - 1)
+            guard left <= right, top <= bottom else { return }
+            for y in top...bottom { for x in left...right { values[y * w + x] = value } }
+        }
         for face in insight.faces { fill(face, grow: 3, min(amount, 0.5)) }
-        for text in insight.text { fill(text, grow: 3, 0) }
-        guard let image = canvas.makeImage() else { return nil }
-        return CIImage(cgImage: image).clampedToExtent().applyingGaussianBlur(sigma: 1.5)
-            .cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
-            .transformed(by: CGAffineTransform(scaleX: size.width / CGFloat(width), y: size.height / CGFloat(height)))
+        for text in insight.text { fill(text, grow: 4, 0) }
+        for _ in 0..<2 {        // soft edges
+            let old = values
+            for y in 0..<h {
+                for x in 0..<w {
+                    var sum: Float = 0
+                    for dy in -1...1 { for dx in -1...1 { sum += old[min(max(y + dy, 0), h - 1) * w + min(max(x + dx, 0), w - 1)] } }
+                    values[y * w + x] = sum / 9
+                }
+            }
+        }
+        return Mask(values: values, width: w, height: h, stepX: Float(w) / Float(width * 2), stepY: Float(h) / Float(height * 2))
     }
 
     // MARK: Light and colour
