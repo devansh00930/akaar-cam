@@ -139,7 +139,12 @@ func memory() -> (Int, Int) {
     _ = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) } }
     return (Int(info.phys_footprint / 1_000_000), Int(info.ledger_phys_footprint_peak / 1_000_000))
 }
-AIFinisher.step = { print("AI TEST memory after \($0): now \(memory().0), most \(memory().1) MB") }
+var clock = Date()
+AIFinisher.step = {
+    print("AI TEST memory after \($0):", String(format: "%.1f s,", Date().timeIntervalSince(clock)), "\(memory().0), most \(memory().1) MB")
+    clock = Date()
+}
+setbuf(stdout, nil)
 for width in [3024.0, 6048.0] {
     let large = try autoreleasepool { () -> Data in
         jpeg(moved(person.transformed(by: CGAffineTransform(scaleX: width / person.extent.width, y: width / person.extent.width))))
@@ -147,6 +152,7 @@ for width in [3024.0, 6048.0] {
     context.clearCaches()
     print("AI TEST large \(width) starts with", memory())
     let began = Date()
+    clock = began
     let result = try finisher.finish(large, fix: LensFix(), table: nil, effects: PhotoEffects())
     print("AI TEST large", result.summary, Date().timeIntervalSince(began), "s, memory", memory())
 }

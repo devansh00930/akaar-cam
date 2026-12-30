@@ -72,9 +72,11 @@ final class AIFinisher {
             var repair = PhotoRepair(fixer: fixer, fix: fix, dehaze: max(fix.dehaze, 0.25))
             // A dark portrait has soft shadows of its own, so there the measuring is more careful.
             repair.isStrong = insight.subject != .person
-            guard let repaired = fixer.run(plain, repair: repair, isLight: false) else { throw AIError.failed }
-            let clean = CIImage(cgImage: repaired).oriented(turn)
-            let photoNow = clean.transformed(by: CGAffineTransform(translationX: -clean.extent.minX, y: -clean.extent.minY))
+            let isLarge = plain.extent.width * plain.extent.height > 16_000_000
+            guard let photoNow = autoreleasepool(invoking: { () -> CIImage? in
+                fixer.run(plain, repair: repair, isLight: false).flatMap { stored(CIImage(cgImage: $0).oriented(turn), isExact: !isLarge) }
+            }) else { throw AIError.failed }
+            context.clearCaches()
             if isPaused() { throw AIError.paused }
 
             AIFinisher.step?("fix")
@@ -89,7 +91,6 @@ final class AIFinisher {
             let cube = try toneCube(for: photoNow, insight: insight, stops: hazeBack, strength: table == nil ? insight.subject.tone : 0)
 
             // 4. Detail, tile by tile. Each tile is blended and coloured at once, so 48 MP fits into memory.
-            let isLarge = photoNow.extent.width * photoNow.extent.height > 16_000_000
             var amount = min(insight.subject.detail + (isNoisy && insight.subject != .document ? 0.15 : 0), 0.85)
             if ProcessInfo.processInfo.thermalState == .critical { amount = 0 }
             if isLarge { amount *= 0.7 }
@@ -113,6 +114,19 @@ final class AIFinisher {
         }
     }
 
+    /// The picture in memory that the graphics chip can read directly. Otherwise it is copied again for each tile.
+    /// An iPhone photo has 8 bits, so that is enough for a very large one.
+    private func stored(_ image: CIImage, isExact: Bool) -> CIImage? {
+        let e = image.extent.integral
+        var made: CVPixelBuffer?
+        CVPixelBufferCreate(nil, Int(e.width), Int(e.height), isExact ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA,
+                            [kCVPixelBufferIOSurfacePropertiesKey: [String: Any](), kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &made)
+        guard let buffer = made else { return nil }
+        context.render(image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)), to: buffer,
+                       bounds: CGRect(x: 0, y: 0, width: e.width, height: e.height), colorSpace: space)
+        return CIImage(cvPixelBuffer: buffer, options: [.colorSpace: space])
+    }
+
     private func scaled(_ image: CIImage, by factor: CGFloat) -> CIImage {
         let size = CGRect(x: 0, y: 0, width: (image.extent.width * factor).rounded(.down), height: (image.extent.height * factor).rounded(.down))
         return image.clampedToExtent()
@@ -124,7 +138,7 @@ final class AIFinisher {
     /// The photo in twice the size (a large one keeps its size), with the AI's detail and colours.
     private func makePicture(_ photo: CIImage, isLarge: Bool, model name: String, amount: CGFloat, insight: PhotoInsight, cube: [Float]?,
                              isPaused: () -> Bool) throws -> CGImage {
-        let source = isLarge ? scaled(photo, by: 0.5) : photo
+        guard let source = isLarge ? stored(scaled(photo, by: 0.5), isExact: true) : photo else { throw AIError.failed }
         let base = isLarge ? photo : scaled(photo, by: 2)
         let width = Int(source.extent.width), height = Int(source.extent.height)
         let t = AIFinisher.tile, p = AIFinisher.margin, step = t - 2 * p
