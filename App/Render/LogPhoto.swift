@@ -46,7 +46,12 @@ enum LogPhoto {
                 .transformed(by: CGAffineTransform(scaleX: CGFloat(n) / e.width, y: CGFloat(n) / e.height))
             var pixels = [Float](repeating: 0, count: n * n * 4)
             context.render(small, toBitmap: &pixels, rowBytes: n * 16, bounds: CGRect(x: 0, y: 0, width: n, height: n), format: .RGBAf, colorSpace: space)
-            return (0..<n * n).map { 0.2126 * pixels[$0 * 4] + 0.7152 * pixels[$0 * 4 + 1] + 0.0722 * pixels[$0 * 4 + 2] }
+            var values: [Float] = []
+            for i in 0..<(n * n) {
+                let red: Float = 0.2126 * pixels[i * 4], green: Float = 0.7152 * pixels[i * 4 + 1], blue: Float = 0.0722 * pixels[i * 4 + 2]
+                values.append(red + green + blue)
+            }
+            return values
         }
         guard let shown = levels(finished.outputImage, normal), let light = levels(plain.outputImage, linear) else { return 0 }
         var ratios: [Float] = []
