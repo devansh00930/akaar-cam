@@ -236,7 +236,7 @@ final class PhotoFixer {
                                 light[x * 3 + c] = n * 3.2179972 * 0.3488713 / (3.2179972 + 0.3488713 - n * 3.2179972)
                             }
                         }
-                        vvpowf(&light, power, light, &count)
+                        light.withUnsafeMutableBufferPointer { vvpowf($0.baseAddress!, power, $0.baseAddress!, &count) }
                         let v = (Float(y + top) + 0.5) / u.size.y
                         for x in 0..<width {
                             var c = SIMD3(light[x * 3], light[x * 3 + 1], light[x * 3 + 2])
@@ -253,7 +253,7 @@ final class PhotoFixer {
                             light[x * 3 + 2] = max(c.z, 0)
                         }
                         for i in power.indices { power[i] = 0.88 }
-                        vvpowf(&light, power, light, &count)
+                        light.withUnsafeMutableBufferPointer { vvpowf($0.baseAddress!, power, $0.baseAddress!, &count) }
                         let to = out + (y + top) * width * 4
                         for x in 0..<width {
                             for c in 0..<3 {

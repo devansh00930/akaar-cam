@@ -86,7 +86,9 @@ final class AIQueue: ObservableObject {
         let problem = AKLongWork.start(withIdentifier: name, title: "AI Enhance", subtitle: subtitle, began: { [weak self] work in
             guard let self, longName == name, !jobs.isEmpty else { return work.finish(true) }
             long = work
+            setPaused(false)
             report(0)
+            self.work()
         }, expired: { [weak self] work in
             work.finish(false)
             guard let self, longName == name else { return }
