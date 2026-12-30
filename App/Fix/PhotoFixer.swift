@@ -167,6 +167,8 @@ final class PhotoFixer {
                        intent: .defaultIntent)
     }
 
+    func clearCaches() { context.clearCaches() }
+
     /// Grain of a normal photo, about 0.01 (clean) to 0.3.
     func noiseLevel(of image: CIImage) -> Float {
         guard let space = CGColorSpace(name: CGColorSpace.displayP3), min(image.extent.width, image.extent.height) > 330 else { return 0.01 }

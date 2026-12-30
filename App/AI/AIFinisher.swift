@@ -87,8 +87,11 @@ final class AIFinisher {
             if isPaused() { throw AIError.paused }
 
             // 3. Light and colour. A chosen LUT or edit is stronger than the AI's own taste.
-            let hazeBack = giveBack(before: plain.oriented(turn), after: photoNow)
-            let cube = try toneCube(for: photoNow, insight: insight, stops: hazeBack, strength: table == nil ? insight.subject.tone : 0)
+            guard let smallBefore = smallCopy(plain.oriented(turn)), let smallNow = smallCopy(photoNow) else { throw AIError.failed }
+            fixer.clearCaches()
+            context.clearCaches()
+            let hazeBack = giveBack(before: smallBefore, after: smallNow)
+            let cube = try toneCube(for: smallNow, insight: insight, stops: hazeBack, strength: table == nil ? insight.subject.tone : 0)
 
             // 4. Detail, tile by tile. Each tile is blended and coloured at once, so 48 MP fits into memory.
             var amount = min(insight.subject.detail + (isNoisy && insight.subject != .document ? 0.15 : 0), 0.85)
@@ -125,6 +128,13 @@ final class AIFinisher {
         context.render(image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)), to: buffer,
                        bounds: CGRect(x: 0, y: 0, width: e.width, height: e.height), colorSpace: space)
         return CIImage(cvPixelBuffer: buffer, options: [.colorSpace: space])
+    }
+
+    /// Colours are measured on this one. Blurring the full picture would need a lot of memory.
+    private func smallCopy(_ image: CIImage) -> CIImage? {
+        let e = image.extent
+        let k = min(1, 1024 / max(e.width, e.height))
+        return stored(scaled(image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)), by: k), isExact: true)
     }
 
     private func scaled(_ image: CIImage, by factor: CGFloat) -> CIImage {
