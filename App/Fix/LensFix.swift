@@ -22,9 +22,9 @@ struct LensFix {
 
     /// Enhance for video. `flat` keeps the light of a log clip as it is and only adds detail.
     mutating func enhance(flat: Bool, iso: Float, isClean: Bool) {
-        let grain = 0.0011 * (max(iso, 50) / 100).squareRoot() * (isClean ? 1 : 2)
+        let grain = 0.0017 * (max(iso, 50) / 100).squareRoot() * (isClean ? 1 : 2)
         uniforms.noise = min(max(grain, 0.0012), 0.016)
-        let calm = min(max(1.15 - uniforms.noise * 45, 0.4), 1)      // noisy pictures get less
+        let calm = min(max(1.15 - uniforms.noise * 32, 0.4), 1)      // noisy pictures get less
         uniforms.crisp = (flat ? 0.75 : 0.9) * calm
         uniforms.detail = 1 + (flat ? 0.12 : 0.18) * calm
         uniforms.squeeze = flat ? 1 : 0.92

@@ -828,7 +828,7 @@ kernel void finishPhoto(device const float4 *in              [[buffer(0)]],
             float fine = here - ring[0], wide = ring[0] - ring[1], broad = ring[1] - ring[2];
             fine *= smoothstep(u.noise, 3.0f * u.noise, abs(fine));
             wide *= smoothstep(u.noise * 0.6f, 2.0f * u.noise, abs(wide));
-            broad *= smoothstep(u.noise * 0.3f, u.noise, abs(broad));
+            broad *= smoothstep(u.noise * 0.45f, 1.5f * u.noise, abs(broad));
             float edge = clamp((fine + 0.7f * wide + 0.5f * broad) * u.sharpen, -0.5f, 0.42f);
 
             float now = stopsOf(light);
