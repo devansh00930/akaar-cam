@@ -30,6 +30,7 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published private(set) var spotMaps: [Lens: SpotMap] = [:]
     @Published private(set) var dehazeValues: [String: Float] = [:]    // one for each camera
     @Published private(set) var enhance: Bool
+    @Published private(set) var aiEnhance: Bool
     @Published var calibration = CalibrationStep.off
 
     @Published private(set) var mode = CameraMode.video
@@ -100,6 +101,8 @@ final class CameraEngine: NSObject, ObservableObject {
     var lensBefore = Lens.wide                             // main, the lens before the calibration
     private var gainTextures: [Lens: MTLTexture] = [:]     // main
     private var photoFixer: PhotoFixer?
+    /// Finishes photos in the background, see AIQueue.
+    private(set) var ai: AIQueue?
     private var veilMaker: VeilMaker?                      // dataQueue
     private var wallMeter: WallMeter?                      // dataQueue
     private var guideMaker: GuideMaker?                    // dataQueue
@@ -183,6 +186,7 @@ final class CameraEngine: NSObject, ObservableObject {
         stabilization = defaults.object(forKey: "stabilization") as? Bool ?? true
         spotFix = defaults.object(forKey: "spotFix") as? Bool ?? true
         enhance = defaults.object(forKey: "enhance") as? Bool ?? true
+        aiEnhance = defaults.object(forKey: "aiEnhance") as? Bool ?? true
         saveLUTInVideo = defaults.bool(forKey: "saveLUTInVideo")
         simple = defaults.bool(forKey: "simple")
         lockWhenRecording = defaults.object(forKey: "lockWhenRecording") as? Bool ?? false
@@ -223,10 +227,17 @@ final class CameraEngine: NSObject, ObservableObject {
             wallMeter = try? WallMeter(processor: processor)
             guideMaker = try? GuideMaker(processor: processor)
             photoFixer = try? PhotoFixer(processor: processor)
+            // Its own fixer, because it works next to the camera.
+            if let own = try? PhotoFixer(processor: processor) { ai = AIQueue(finisher: AIFinisher(fixer: own)) }
         }
         for lens in Lens.calibrated {
             if let map = SpotStore.load(lens.rawValue) { spotMaps[lens] = map }
         }
+        ai?.spotGain = { [weak self] name in
+            guard let self, let lens = Lens(rawValue: name), let map = spotMaps[lens] else { return nil }
+            return gainTexture(for: lens, map: map)
+        }
+        ai?.didSave = { [weak self] id, image in self?.lastShot = Shot(id: id, isVideo: false, image: image) }
         for (name, value) in defaults.dictionary(forKey: "dehaze") ?? [:] {
             if let number = value as? NSNumber { dehazeValues[name] = number.floatValue }
         }
@@ -460,6 +471,12 @@ final class CameraEngine: NSObject, ObservableObject {
     func setEnhance(_ value: Bool) {
         enhance = value
         UserDefaults.standard.set(value, forKey: "enhance")
+        updateLook()
+    }
+
+    func setAIEnhance(_ value: Bool) {
+        aiEnhance = value
+        UserDefaults.standard.set(value, forKey: "aiEnhance")
         updateLook()
     }
 
@@ -1735,6 +1752,22 @@ final class CameraEngine: NSObject, ObservableObject {
             let table = isRaw || simple ? nil : selectedLook.flatMap { luts.table(for: $0) }
             let effects = isRaw || simple ? PhotoEffects()
                 : PhotoEffects(sharpen: edits[.sharpness], vignette: edits[.vignette], blur: edits[.blur])
+            if usesAI, !isRaw, let ai {
+                // The camera is free again as soon as the photo is stored. The AI saves it to Photos later.
+                let fix = repair?.fix ?? LensFix(), lens = self.lens.camera.rawValue, image = shotImage
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let graded = recipe?.table() ?? table
+                    DispatchQueue.main.async {
+                        if ai.add(data, fix: fix, lens: lens, table: graded, effects: effects, thumbnail: image) {
+                            self.lastShot = Shot(id: "", isVideo: false, image: self.shotImage ?? image)
+                            self.saveEnded(nil)
+                        } else {
+                            self.savePhoto(data, lutFailed: true)
+                        }
+                    }
+                }
+                return
+            }
             DispatchQueue.global(qos: .userInitiated).async {
                 let repairs = !isRaw && repair?.isActive == true
                 guard repairs || recipe != nil || table != nil || !effects.isEmpty else { return self.savePhoto(data, lutFailed: false) }

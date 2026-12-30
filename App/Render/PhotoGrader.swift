@@ -44,8 +44,7 @@ enum PhotoGrader {
     static func grade(_ photo: Data, table: LUTTable?, strength: Float, effects: PhotoEffects = PhotoEffects(),
                       repair: PhotoRepair? = nil) -> Data? {
         autoreleasepool {
-            guard var image = CIImage(data: photo, options: [.applyOrientationProperty: true]),
-                  let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+            guard var image = CIImage(data: photo, options: [.applyOrientationProperty: true]) else { return nil }
             let properties = image.properties
             // The lens fix comes first and works on the picture as the sensor sees it.
             if let repair, repair.isActive {
@@ -53,35 +52,42 @@ enum PhotoGrader {
                 let turn = (plain.properties[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 1
                 image = CIImage(cgImage: fixed).oriented(CGImagePropertyOrientation(rawValue: turn) ?? .up)
             }
-            var output = image
-            if effects.blur > 0 { output = blurBackground(output, amount: effects.blur) }
-            if effects.sharpen > 0 {
-                output = output.applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": 0.9 * effects.sharpen,
-                                                                                 "inputRadius": 2.0])
-            }
-            if effects.vignette > 0 { output = darkenEdges(output, amount: effects.vignette) }
-            if let table {
-                guard let filter = CIFilter(name: "CIColorCubeWithColorSpace") else { return nil }
-                let values = cube(for: table, strength: strength)
-                let data = values.withUnsafeBufferPointer { Data(buffer: $0) }
-                filter.setValue(cubeSize, forKey: "inputCubeDimension")
-                filter.setValue(data, forKey: "inputCubeData")
-                filter.setValue(space, forKey: "inputColorSpace")
-                filter.setValue(output, forKey: kCIInputImageKey)
-                guard let graded = filter.outputImage else { return nil }
-                output = graded
-            }
-            // LUTs are made for sRGB. Without one the photo keeps the wider colours of the iPhone.
-            let target = table == nil ? CGColorSpace(name: CGColorSpace.displayP3) ?? space : space
-            guard let rendered = context.createCGImage(output, from: image.extent, format: .RGBA8, colorSpace: target),
-                  let picture = opaque(rendered, space: target) else { return nil }
-            // The HDR layer makes bright parts glow on the iPhone screen. It only fits a photo that still looks the same.
-            if table == nil, effects.blur == 0, let glow = HDRLayer(photo),
-               let result = write(picture, properties: cleaned(properties, notes: glow.notes), glow: glow), glow.isGood(in: result) {
-                return result
-            }
-            return write(picture, properties: cleaned(properties))
+            return finish(image, original: photo, properties: properties, table: table, strength: strength, effects: effects)
         }
+    }
+
+    /// Edits, LUT and writing for an upright picture. `original` gives the HDR layer.
+    static func finish(_ image: CIImage, original: Data, properties: [String: Any], table: LUTTable?, strength: Float,
+                       effects: PhotoEffects, quality: Double = 0.95) -> Data? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        var output = image
+        if effects.blur > 0 { output = blurBackground(output, amount: effects.blur) }
+        if effects.sharpen > 0 {
+            output = output.applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": 0.9 * effects.sharpen,
+                                                                             "inputRadius": 2.0])
+        }
+        if effects.vignette > 0 { output = darkenEdges(output, amount: effects.vignette) }
+        if let table {
+            guard let filter = CIFilter(name: "CIColorCubeWithColorSpace") else { return nil }
+            let values = cube(for: table, strength: strength)
+            let data = values.withUnsafeBufferPointer { Data(buffer: $0) }
+            filter.setValue(cubeSize, forKey: "inputCubeDimension")
+            filter.setValue(data, forKey: "inputCubeData")
+            filter.setValue(space, forKey: "inputColorSpace")
+            filter.setValue(output, forKey: kCIInputImageKey)
+            guard let graded = filter.outputImage else { return nil }
+            output = graded
+        }
+        // LUTs are made for sRGB. Without one the photo keeps the wider colours of the iPhone.
+        let target = table == nil ? CGColorSpace(name: CGColorSpace.displayP3) ?? space : space
+        guard let rendered = context.createCGImage(output, from: image.extent, format: .RGBA8, colorSpace: target),
+              let picture = opaque(rendered, space: target) else { return nil }
+        // The HDR layer makes bright parts glow on the iPhone screen. It only fits a photo that still looks the same.
+        if table == nil, effects.blur == 0, let glow = HDRLayer(original),
+           let result = write(picture, properties: cleaned(properties, notes: glow.notes, quality: quality), glow: glow), glow.isGood(in: result) {
+            return result
+        }
+        return write(picture, properties: cleaned(properties, quality: quality))
     }
 
     /// Blurs everything behind a person. A photo without a person stays as it is.
@@ -143,7 +149,7 @@ enum PhotoGrader {
     /// Keeps camera details, date and place. Apple's private notes describe the HDR layer of the
     /// original photo. That layer is gone after grading, and Photos shows a black picture if the notes stay.
     /// `notes` are given only when the HDR layer is written too.
-    static func cleaned(_ all: [String: Any], notes: [String: Any]? = nil) -> [String: Any] {
+    static func cleaned(_ all: [String: Any], notes: [String: Any]? = nil, quality: Double = 0.95) -> [String: Any] {
         var kept: [String: Any] = [:]
         for key in [kCGImagePropertyExifDictionary, kCGImagePropertyTIFFDictionary, kCGImagePropertyGPSDictionary] {
             kept[key as String] = all[key as String]
@@ -155,7 +161,7 @@ enum PhotoGrader {
         }
         if let notes { kept[kCGImagePropertyMakerAppleDictionary as String] = notes }
         kept[kCGImagePropertyOrientation as String] = 1
-        kept[kCGImageDestinationLossyCompressionQuality as String] = 0.95
+        kept[kCGImageDestinationLossyCompressionQuality as String] = quality
         return kept
     }
 

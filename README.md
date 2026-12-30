@@ -40,6 +40,7 @@ Free Apple ID par app 7 din chalti hai. Uske baad step 2 dobara karo.
 - **Dehaze:** photo aur video mein dhundhlapan naap ke utna hi hatata hai. 1x par pehle se 25.
 - **Light aur colour:** record karte waqt bhi camera light ke hisaab se badalta hai. Settings ka "Lock light and color while recording" sirf Log ke liye hai aur pehle se band hai.
 - **Enhance:** photo mein asli texture aur halka natural grain. Photo aur video dono mein, Simple aur Log mein bhi. Log flat hi rehta hai, sirf detail badhti hai. ProRAW file waisi hi rehti hai.
+- **AI Enhance:** photo ko samajhta hai (chehra, phool, khana, bahar, text), dhundh aur noise hatata hai, colour theek karta hai aur 12 MP photo ko 48 MP bana deta hai. Sab phone ke andar hota hai, internet nahi chahiye. Text par AI detail nahi lagti, warna akshar badal sakte hain. Lens Fix panel mein "Old photo" se purani photo bhi sudhar sakti hai.
 - **Sound:** 48 kHz, 24-bit, phone allow kare to stereo.
 - **Standard mode:** Apple ka 10-bit HDR (HLG) video log curve mein badalta hai. 60 fps tak, smooth.
 
@@ -58,6 +59,7 @@ Editing: `Akaar_LUTs_cube` pack ki koi bhi .cube LUT clip par lagao
 - `App/Camera`: camera aur recording
 - `App/Render`, `App/Resources/Shaders.txt`: RAW develop, log curve aur LUT (GPU)
 - `App/Fix`: Spot Fix, Dehaze, Enhance
+- `App/AI`, `App/Models`: photo AI (Core ML)
 - `App/LUT`: LUT library aur .cube import
 - `App/UI`: screens
 - `tools/make_luts.py`: Akaar LUTs yahin se banti hain

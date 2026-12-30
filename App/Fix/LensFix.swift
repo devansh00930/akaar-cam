@@ -47,10 +47,10 @@ struct LensFix {
 
 /// The part of the light that is taken off as haze. Real black things give back about 3% of the light around them,
 /// so only what is above that is haze. A clear picture loses nothing, and its shadows stay open.
-func hazePart(slider: Float, dark: Float, mean: Float) -> Float {
+func hazePart(slider: Float, dark: Float, mean: Float, isStrong: Bool = false) -> Float {
     guard slider > 0, mean > 0.0001 else { return 0 }
-    let measured = max(dark / mean - 0.03, 0) * 1.8 * min(slider / 0.25, 1)
-    return min(measured, 0.16) + max(slider - 0.25, 0) * 0.16
+    let measured = max(dark / mean - 0.03, 0) * (isStrong ? 2.5 : 1.8) * min(slider / 0.25, 1)
+    return min(measured, isStrong ? 0.24 : 0.16) + max(slider - 0.25, 0) * 0.16
 }
 
 /// Finds out how hazy the video is: how bright its darkest parts are. Call on one serial queue.

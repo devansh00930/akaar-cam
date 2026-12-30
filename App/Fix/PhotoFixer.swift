@@ -35,6 +35,8 @@ struct PhotoRepair {
     var enhance = false
     /// A log photo keeps its flat light, Enhance only adds detail.
     var keepsLight = false
+    /// The photo AI takes off more haze. It gives the light back afterwards.
+    var isStrong = false
 
     var isActive: Bool { fix.uniforms.spot > 0 || dehaze > 0 || enhance }
 }
@@ -45,6 +47,8 @@ final class PhotoFixer {
     private let pipeline: MTLComputePipelineState
     private let blank: MTLTexture
     private let context = CIContext(options: [.cacheIntermediates: false])
+    /// How much haze the last photo had. Only for a fixer that is used on one queue.
+    private(set) var lastHaze: Float = 0
     private static let margin = 18      // 2 x the widest ring of finishPhoto
     private static let strip = 512
 
@@ -80,7 +84,8 @@ final class PhotoFixer {
             guard var small = smallCopy(image, extent: extent, space: input, isLight: isLight) else { return nil }
             let seenBefore = small.light
             let levels = small.light.map { max(0.2126 * $0.x + 0.7152 * $0.y + 0.0722 * $0.z, 0) }.sorted()
-            u.haze = hazePart(slider: repair.dehaze, dark: levels[levels.count / 200], mean: levels.reduce(0, +) / Float(levels.count))
+            u.haze = hazePart(slider: repair.dehaze, dark: levels[levels.count / 200], mean: levels.reduce(0, +) / Float(levels.count), isStrong: repair.isStrong)
+            lastHaze = u.haze
             if u.haze > 0 {
                 let haze = PhotoPlan.veil(light: small.light, width: small.width, height: small.height)
                 var pixels: [Float16] = []
@@ -160,6 +165,12 @@ final class PhotoFixer {
         return CGImage(width: width, height: height, bitsPerComponent: 16, bitsPerPixel: 64, bytesPerRow: outBytes,
                        space: output, bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: true,
                        intent: .defaultIntent)
+    }
+
+    /// Grain of a normal photo, about 0.01 (clean) to 0.3.
+    func noiseLevel(of image: CIImage) -> Float {
+        guard let space = CGColorSpace(name: CGColorSpace.displayP3), min(image.extent.width, image.extent.height) > 330 else { return 0.01 }
+        return noise(of: image, extent: image.extent.integral, space: space, isLight: false)
     }
 
     private func pixels(_ image: CIImage, _ bounds: CGRect, _ space: CGColorSpace) -> [SIMD4<Float>] {

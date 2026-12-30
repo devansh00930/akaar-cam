@@ -30,7 +30,7 @@ struct SettingsSheet: View {
                     }
                 }
                 Section {
-                    NavigationLink("LUT credits") { CreditsView() }
+                    NavigationLink("Credits") { CreditsView() }
                     ShareLink("Send problem report", items: Diagnostics.shared.files)
                 } footer: {
                     Text("The report says what the camera did last. It has no photos or videos.")
@@ -147,14 +147,23 @@ struct CreditsView: View {
             credit("Slay Neon", "slay (slaycamera.com). CC BY 4.0")
             credit("Tri-X Classic", "t3mujinpack by João Almeida. MIT License")
             credit("Other free looks", "Clipabay by Black Ribbon Studios, Lightframes, and motion-pack by ANVE. CC0 1.0")
+            credit("AI detail", "Real-ESRGAN by Xintao Wang and others. Copyright (c) 2021, Xintao Wang. BSD 3-Clause License")
+            credit("AI colour", "Image-Adaptive 3D LUT by Hui Zeng, Jianrui Cai, Lida Li, Zisheng Cao and Lei Zhang. Apache License 2.0")
             Section {
                 Text("These LUTs were changed to work on log video. Film names belong to their owners, who are not connected to this app.")
                 Link("CC BY 4.0 licence", destination: URL(string: "https://creativecommons.org/licenses/by/4.0/legalcode")!)
             }
             .font(.footnote)
+            Section("AI licences") {
+                Text(verbatim: licences).font(.caption2)
+            }
         }
-        .navigationTitle("LUT credits")
+        .navigationTitle("Credits")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var licences: String {
+        Bundle.main.url(forResource: "ai_licences", withExtension: "txt").flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
     }
 
     private func credit(_ title: String, _ text: String) -> some View {

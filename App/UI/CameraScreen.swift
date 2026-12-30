@@ -23,6 +23,31 @@ enum Panel: String, CaseIterable, Identifiable {
     }
 }
 
+/// Says what the photo AI is doing.
+private struct AIPill: View {
+    @ObservedObject var queue: AIQueue
+
+    var body: some View {
+        if let text {
+            HStack(spacing: 7) {
+                if queue.waiting > 0 { ProgressView().controlSize(.mini).tint(.white) }
+                Text(text).lineLimit(1)
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color.black.opacity(0.6), in: Capsule())
+        }
+    }
+
+    private var text: String? {
+        if let note = queue.note { return note }
+        guard queue.waiting > 0 else { return nil }
+        return queue.waiting == 1 ? "AI is working. Keep the app open" : "AI is working, \(queue.waiting) photos left"
+    }
+}
+
 struct CameraScreen: View {
     @ObservedObject var engine: CameraEngine
     @ObservedObject var luts: LUTStore
@@ -175,7 +200,7 @@ struct CameraScreen: View {
         if engine.mode == .photo {
             if engine.usesPhotoRaw { return "RAW" }
             if engine.usesPhotoLog { return "LOG" }
-            return engine.hasLook ? "LUT" : engine.usesEnhance ? "ENHANCE" : ""
+            return engine.hasLook ? "LUT" : engine.usesAI ? "AI" : engine.usesEnhance ? "ENHANCE" : ""
         }
         return engine.savesLook ? "LUT" : "LOG"
     }
@@ -207,6 +232,12 @@ struct CameraScreen: View {
                 }
                 .padding(10)
                 .frame(maxHeight: .infinity, alignment: .top)
+                if let ai = engine.ai {
+                    AIPill(queue: ai)
+                        .padding(.bottom, 12)
+                        .frame(maxHeight: .infinity, alignment: .bottom)
+                        .allowsHitTesting(false)
+                }
                 if engine.isLocked {
                     Text("AE/AF LOCK")
                         .font(.caption.weight(.bold))
@@ -381,6 +412,7 @@ struct CameraScreen: View {
                 .clipShape(RoundedRectangle(cornerRadius: 9))
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.7), lineWidth: 1))
             }
+            .disabled(engine.mode == .photo && shot.id.isEmpty)      // the AI is still working on it
             .accessibilityLabel("Last shot")
         } else {
             Color.clear.frame(width: 46, height: 46)

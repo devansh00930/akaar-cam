@@ -1,0 +1,135 @@
+// Runs the photo AI on the build machine: models, understanding, size, colours, text and speed.
+import CoreGraphics
+import CoreImage
+import CoreML
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+func fail(_ text: String) { print("error: AI TEST \(text)") }
+
+let context = CIContext()
+let p3 = CGColorSpace(name: CGColorSpace.displayP3)!
+let processor = try FrameProcessor()
+AIFinisher.units = .cpuOnly        // the build machine has no Neural Engine
+let finisher = AIFinisher(fixer: try PhotoFixer(processor: processor))
+
+// The colour model must say the same as the original one: 1.3106 0.8493 -1.2105
+var ramp: [SIMD3<Float>] = []
+for y in 0..<256 { for x in 0..<256 { ramp.append(SIMD3(Float(x), Float(y), Float((x + y) / 2)) / 255) } }
+let weights = try finisher.toneWeights(ramp)
+print("AI TEST tone weights", weights)
+if zip(weights, [1.3106, 0.8493, -1.2105] as [Float]).contains(where: { abs($0 - $1) > 0.03 }) { fail("tone weights are wrong") }
+
+func jpeg(_ image: CIImage, _ properties: [String: Any] = [:]) -> Data {
+    let data = NSMutableData()
+    let d = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)!
+    CGImageDestinationAddImage(d, context.createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: p3)!, properties as CFDictionary)
+    CGImageDestinationFinalize(d)
+    return data as Data
+}
+
+func average(_ image: CIImage, _ part: CGRect) -> SIMD3<Float> {
+    var v = [Float](repeating: 0, count: 4)
+    context.render(image.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: part)]), toBitmap: &v, rowBytes: 16,
+                   bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBAf, colorSpace: p3)
+    return SIMD3(v[0], v[1], v[2])
+}
+
+func moved(_ image: CIImage) -> CIImage { image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY)) }
+
+/// Before left, after right, and a close look below.
+func sheet(_ before: CIImage, _ after: CIImage, _ name: String) {
+    let a = before.transformed(by: CGAffineTransform(scaleX: after.extent.width / before.extent.width, y: after.extent.height / before.extent.height))
+    let k = 640 / after.extent.width, h = after.extent.height * k
+    let whole = [a, after].enumerated().map { i, p in moved(p.transformed(by: CGAffineTransform(scaleX: k, y: k))).transformed(by: CGAffineTransform(translationX: CGFloat(i) * 650, y: 490)) }
+    let e = after.extent
+    let close = [a, after].enumerated().map { i, p in
+        moved(p.cropped(to: CGRect(x: e.midX - 320, y: e.midY - 240, width: 640, height: 480))).transformed(by: CGAffineTransform(translationX: CGFloat(i) * 650, y: 0))
+    }
+    let all = (whole + close).reduce(CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 1290, height: 490 + h))) { $1.composited(over: $0) }
+    try? FileManager.default.createDirectory(atPath: "build/test", withIntermediateDirectories: true)
+    try? context.writeJPEGRepresentation(of: all, to: URL(fileURLWithPath: "build/test/person_\(name).jpg"), colorSpace: p3,
+                                         options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.82])
+}
+
+@discardableResult
+func run(_ name: String, _ photo: Data, fix: LensFix = LensFix()) throws -> (CIImage, AIFinisher.Result)? {
+    let before = moved(CIImage(data: photo, options: [.applyOrientationProperty: true])!)
+    let began = Date()
+    let result = try finisher.finish(photo, fix: fix, table: nil, effects: PhotoEffects())
+    let after = CIImage(data: result.data, options: [.applyOrientationProperty: true])!
+    print("AI TEST \(name): \(result.summary) | \(result.insight.labels.joined(separator: " ")) | \(result.insight.faces.count) faces, \(result.insight.text.count) text |",
+          Int(after.extent.width), Int(after.extent.height), String(format: "%.1f s, %.1f MB", Date().timeIntervalSince(began), Double(result.data.count) / 1e6))
+    if after.extent.width != before.extent.width * 2 || after.extent.height != before.extent.height * 2 { fail("\(name) has the wrong size") }
+    // The same picture at the same place: light may change, but not by much, and nothing may be turned.
+    for (x, y) in [(0.1, 0.1), (0.8, 0.1), (0.1, 0.8), (0.8, 0.8), (0.45, 0.45)] {
+        let a = average(before, CGRect(x: before.extent.width * x, y: before.extent.height * y, width: 60, height: 60))
+        let b = average(after, CGRect(x: after.extent.width * x, y: after.extent.height * y, width: 120, height: 120))
+        if abs((a - b).sum() / 3) > 0.3 { fail("\(name) changed too much at \(x) \(y): \(a) \(b)") }
+    }
+    sheet(before, after, name)
+    return (after, result)
+}
+
+// A photo of a person, stored sideways like the iPhone does
+let person = CIImage(contentsOf: URL(fileURLWithPath: "tools/tests/person.jpg"))!
+let turned = moved(person.oriented(.left))
+if let (after, result) = try run("ai_1", jpeg(turned, [kCGImagePropertyOrientation as String: 6])) {
+    if after.properties["Orientation"] as? Int ?? 1 != 1 { fail("the photo is still turned") }
+    print("AI TEST person subject", result.insight.subject.rawValue)
+}
+for i in 1...3 {
+    let url = URL(fileURLWithPath: "build/samples/\(i).jpg")
+    guard let image = CIImage(contentsOf: url) else { continue }
+    let e = image.extent
+    let small = moved(image.cropped(to: CGRect(x: e.midX - 700, y: e.midY - 500, width: 1400, height: 1000)))
+    try run("ai_\(i + 1)", jpeg(small))
+}
+
+// Haze: white light over the whole picture must go away, the picture must not get darker.
+if let image = CIImage(contentsOf: URL(fileURLWithPath: "build/samples/1.jpg")) {
+    let part = moved(image.cropped(to: CGRect(x: 300, y: 200, width: 1000, height: 750)))
+    let hazy = part.applyingFilter("CIColorMatrix", parameters: ["inputRVector": CIVector(x: 0.75, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: 0.75, z: 0, w: 0),
+                                                                "inputBVector": CIVector(x: 0, y: 0, z: 0.75, w: 0), "inputBiasVector": CIVector(x: 0.09, y: 0.09, z: 0.1, w: 0)])
+    if let (after, result) = try run("ai_5", jpeg(hazy)) {
+        let a = average(hazy, hazy.extent), b = average(after, after.extent)
+        print("AI TEST haze:", result.summary, "| before", a, "after", b)
+        if !result.summary.contains("haze") { fail("the haze was not found") }
+        if b.y < a.y * 0.75 { fail("the photo got too dark") }
+    }
+}
+
+// Text keeps its letters: the AI must leave it alone. And a grey ramp must have no seams between tiles.
+let canvas = CGContext(data: nil, width: 1200, height: 900, bitsPerComponent: 8, bytesPerRow: 0, space: p3, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+for x in 0..<1200 { canvas.setFillColor(gray: 0.2 + 0.6 * CGFloat(x) / 1200, alpha: 1); canvas.fill(CGRect(x: x, y: 0, width: 1, height: 900)) }
+let words = CTLineCreateWithAttributedString(NSAttributedString(string: "AKAAR CAM 2026", attributes: [
+    NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("Helvetica-Bold" as CFString, 90, nil)]))
+canvas.textPosition = CGPoint(x: 200, y: 600)
+CTLineDraw(words, canvas)
+if let (after, result) = try run("ai_6", jpeg(CIImage(cgImage: canvas.makeImage()!))) {
+    if result.insight.text.isEmpty { fail("the text was not found") }
+    // Row in the lower part, without text
+    var line = [SIMD4<Float>](repeating: .zero, count: 2400)
+    context.render(after.applyingFilter("CIBoxBlur", parameters: [kCIInputRadiusKey: 6]), toBitmap: &line, rowBytes: 2400 * 16,
+                   bounds: CGRect(x: 0, y: 300, width: 2400, height: 1), format: .RGBAf, colorSpace: p3)
+    var worst: Float = 0
+    for x in 40..<2360 { worst = max(worst, abs(line[x + 8].y - line[x - 8].y)) }
+    print("AI TEST largest step in the ramp", worst)
+    if worst > 0.035 { fail("there are seams between the tiles") }
+}
+
+// Stops at once when the app goes to the background
+do {
+    _ = try finisher.finish(jpeg(person), fix: LensFix(), table: nil, effects: PhotoEffects(), isPaused: { true })
+    fail("did not stop")
+} catch AIError.paused { print("AI TEST pause ok") }
+
+// With a LUT and a large source
+let large = moved(person.transformed(by: CGAffineTransform(scaleX: 4800 / person.extent.width, y: 4800 / person.extent.width)))
+if CommandLine.arguments.contains("large") {
+    let began = Date()
+    let result = try finisher.finish(jpeg(large), fix: LensFix(), table: nil, effects: PhotoEffects())
+    print("AI TEST large", large.extent.size, result.summary, Date().timeIntervalSince(began))
+}
+print("AI TEST done")

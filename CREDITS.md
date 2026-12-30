@@ -38,3 +38,12 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Photo AI
+
+| Part | Source | Licence |
+|---|---|---|
+| Detail and noise (DetailSoft, DetailClean) | Real-ESRGAN `realesr-general-x4v3` and `realesr-general-wdn-x4v3`, https://github.com/xinntao/Real-ESRGAN | BSD 3-Clause |
+| Light and colour (ToneBrain, tone.bin) | Image-Adaptive-3DLUT, https://github.com/HuiZeng/Image-Adaptive-3DLUT | Apache 2.0 |
+
+Both were converted to Core ML and changed. Full licence texts: `App/Resources/ai_licences.txt`.

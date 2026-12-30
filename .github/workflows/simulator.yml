@@ -26,7 +26,10 @@ jobs:
             mkdir -p build/run_$t; cp tools/tests/${t}_test.swift build/run_$t/main.swift; cp App/Resources/Shaders.txt build/run_$t/
             swiftc -O build/run_$t/main.swift $SRC -o build/run_$t/run && ./build/run_$t/run || echo "error: test $t failed"
           done
-          for n in blur vignette edits load fix_0 fix_1 fix_2 fix_3 fix_4 fix_5 video_0 video_1 video_2 video_3 video_4 video_5 crop_1 crop_2 crop_3; do [ -f build/test/person_$n.jpg ] && { echo "SHOT p_$n BEGIN"; base64 -i build/test/person_$n.jpg | fold -w 200 | sed 's/^/IMG:/'; echo "SHOT p_$n END"; }; done; true
+          mkdir -p build/run_ai; cp tools/tests/ai_test.swift build/run_ai/main.swift; cp App/Resources/Shaders.txt App/Resources/tone.bin build/run_ai/
+          for m in DetailSoft DetailClean ToneBrain; do xcrun coremlcompiler compile App/Models/$m.mlpackage build/run_ai > /dev/null || echo "error: $m does not compile"; done
+          swiftc -O build/run_ai/main.swift $SRC App/AI/PhotoBrain.swift App/AI/AIFinisher.swift -o build/run_ai/run && ./build/run_ai/run || echo "error: test ai failed"
+          for n in blur vignette edits load fix_0 fix_1 fix_2 fix_3 fix_4 fix_5 video_0 video_1 video_2 video_3 video_4 video_5 crop_1 crop_2 crop_3 ai_1 ai_2 ai_3 ai_4 ai_5 ai_6; do [ -f build/test/person_$n.jpg ] && { echo "SHOT p_$n BEGIN"; base64 -i build/test/person_$n.jpg | fold -w 200 | sed 's/^/IMG:/'; echo "SHOT p_$n END"; }; done; true
       - name: Build for the simulator
         run: |
           brew install xcodegen

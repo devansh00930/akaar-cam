@@ -1,0 +1,336 @@
+import CoreGraphics
+import CoreImage
+import CoreML
+import CoreVideo
+import Foundation
+import ImageIO
+
+enum AIError: LocalizedError {
+    case missingModel
+    case paused
+    case failed
+
+    var errorDescription: String? {
+        switch self {
+        case .missingModel: return "The AI model is missing from the app."
+        case .paused: return "Waiting for the app to open again."
+        case .failed: return "The AI could not finish this photo."
+        }
+    }
+}
+
+/// The photo AI: understands the photo, takes off haze and noise, adds detail and sets light and colour.
+/// Call on one serial queue.
+final class AIFinisher {
+    struct Result {
+        let data: Data
+        let summary: String
+        let insight: PhotoInsight
+    }
+
+    private let fixer: PhotoFixer
+    private let context = CIContext(options: [.cacheIntermediates: false])
+    private let space = CGColorSpace(name: CGColorSpace.displayP3)!
+    private var models: [String: MLModel] = [:]
+    /// Three colour tables, red fastest. The tone model says how to mix them.
+    private lazy var tables: [Float] = {
+        guard let url = Bundle.main.url(forResource: "tone", withExtension: "bin"), let data = try? Data(contentsOf: url) else { return [] }
+        return data.withUnsafeBytes { $0.bindMemory(to: Float16.self).map(Float.init) }
+    }()
+    /// The graphics chip is busy with the camera preview, the Neural Engine is free.
+    static var units = MLComputeUnits.cpuAndNeuralEngine
+    static let tile = 512
+    static let margin = 16      // a multiple of 16, so the tiles fit together without seams
+
+    init(fixer: PhotoFixer) { self.fixer = fixer }
+
+    private func model(_ name: String) throws -> MLModel {
+        if let model = models[name] { return model }
+        guard let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc") else { throw AIError.missingModel }
+        let setup = MLModelConfiguration()
+        setup.computeUnits = AIFinisher.units
+        let model = try MLModel(contentsOf: url, configuration: setup)
+        models[name] = model
+        return model
+    }
+
+    /// `isPaused` is asked all the time: iOS gives no graphics to an app in the background.
+    func finish(_ photo: Data, fix: LensFix, table: LUTTable?, effects: PhotoEffects,
+                isPaused: () -> Bool = { false }) throws -> Result {
+        try autoreleasepool {
+            guard let plain = CIImage(data: photo) else { throw AIError.failed }
+            let turn = CGImagePropertyOrientation(rawValue: (plain.properties[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 1) ?? .up
+
+            // 1. Lens spots and haze, on the picture as the sensor saw it.
+            var repair = PhotoRepair(fixer: fixer, fix: fix, dehaze: max(fix.dehaze, 0.25))
+            repair.isStrong = true
+            guard let repaired = fixer.run(plain, repair: repair, isLight: false) else { throw AIError.failed }
+            let clean = CIImage(cgImage: repaired).oriented(turn)
+            let photoNow = clean.transformed(by: CGAffineTransform(translationX: -clean.extent.minX, y: -clean.extent.minY))
+            if isPaused() { throw AIError.paused }
+
+            // 2. What is it?
+            let insight = PhotoBrain.look(at: photoNow, context: context)
+            let noise = fixer.noiseLevel(of: plain)
+            let exif = plain.properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
+            let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.floatValue ?? 0
+            let isNoisy = noise > 0.045 || iso >= 640
+            if isPaused() { throw AIError.paused }
+
+            // 3. Detail
+            var picture = photoNow
+            let pixels = photoNow.extent.width * photoNow.extent.height
+            var amount = min(insight.subject.detail + (isNoisy && insight.subject != .document ? 0.15 : 0), 0.85)
+            if ProcessInfo.processInfo.thermalState == .critical { amount = 0 }
+            let isLarge = pixels > 16_000_000
+            if isLarge { amount *= 0.7 }
+            let source = isLarge ? scaled(photoNow, by: 0.5) : photoNow
+            if amount > 0 || !isLarge {
+                let size = CGSize(width: source.extent.width * 2, height: source.extent.height * 2)
+                let base = isLarge ? photoNow : scaled(photoNow, by: 2)
+                if amount > 0, let detail = try addDetail(to: source, model: isNoisy ? "DetailClean" : "DetailSoft", isPaused: isPaused),
+                   let mask = mask(insight, amount: CGFloat(amount), size: size) {
+                    picture = CIImage(cgImage: detail).applyingFilter("CIBlendWithMask", parameters: [
+                        kCIInputBackgroundImageKey: base, kCIInputMaskImageKey: mask]).cropped(to: CGRect(origin: .zero, size: size))
+                } else {
+                    picture = base.cropped(to: CGRect(origin: .zero, size: size))
+                }
+            }
+
+            // 4. Light and colour. A chosen LUT or edit is stronger than the AI's own taste.
+            let hazeBack = giveBack(before: plain.oriented(turn), after: photoNow)
+            if let cube = try toneCube(for: photoNow, insight: insight, stops: hazeBack, strength: table == nil ? insight.subject.tone : 0) {
+                guard let filter = CIFilter(name: "CIColorCubeWithColorSpace") else { throw AIError.failed }
+                filter.setValue(AIFinisher.cubeSize, forKey: "inputCubeDimension")
+                filter.setValue(cube.withUnsafeBufferPointer { Data(buffer: $0) }, forKey: "inputCubeData")
+                filter.setValue(space, forKey: "inputColorSpace")
+                filter.setValue(picture, forKey: kCIInputImageKey)
+                picture = filter.outputImage ?? picture
+            }
+            if isPaused() { throw AIError.paused }
+            guard let data = PhotoGrader.finish(picture, original: photo, properties: plain.properties, table: table, strength: 1, effects: effects, quality: 0.9),
+                  !isPaused() else { throw isPaused() ? AIError.paused : AIError.failed }
+
+            var words = [insight.subject.rawValue]
+            if fixer.lastHaze > 0.03 { words.append("haze removed") }
+            if isNoisy { words.append("noise cleaned") }
+            let millions = Int((picture.extent.width * picture.extent.height / 1_000_000).rounded())
+            words.append("\(millions) MP")
+            return Result(data: data, summary: words.joined(separator: ", "), insight: insight)
+        }
+    }
+
+    private func scaled(_ image: CIImage, by factor: CGFloat) -> CIImage {
+        let size = CGRect(x: 0, y: 0, width: (image.extent.width * factor).rounded(.down), height: (image.extent.height * factor).rounded(.down))
+        return image.clampedToExtent()
+            .applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: factor, kCIInputAspectRatioKey: 1.0]).cropped(to: size)
+    }
+
+    // MARK: Detail
+
+    /// The photo in twice the size, made tile by tile.
+    private func addDetail(to image: CIImage, model name: String, isPaused: () -> Bool) throws -> CGImage? {
+        let model = try model(name)
+        let width = Int(image.extent.width), height = Int(image.extent.height)
+        let t = AIFinisher.tile, p = AIFinisher.margin, step = t - 2 * p
+        let row = width * 2 * 4
+        var result = Data(count: row * height * 2)
+        let endless = image.clampedToExtent()
+        var made: CVPixelBuffer?
+        CVPixelBufferCreate(nil, t, t, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [String: Any]()] as CFDictionary, &made)
+        guard let input = made else { throw AIError.failed }
+        for top in stride(from: 0, to: height, by: step) {
+            for left in stride(from: 0, to: width, by: step) {
+                if isPaused() { throw AIError.paused }
+                try autoreleasepool {
+                    // Core Image counts from the bottom, the result from the top.
+                    let bounds = CGRect(x: left - p, y: height - (top - p + t), width: t, height: t)
+                    context.render(endless, to: input, bounds: bounds, colorSpace: space)
+                    let features = try MLDictionaryFeatureProvider(dictionary: ["photo": MLFeatureValue(pixelBuffer: input)])
+                    guard let output = try model.prediction(from: features).featureValue(for: "detail")?.imageBufferValue else { throw AIError.failed }
+                    CVPixelBufferLockBaseAddress(output, .readOnly)
+                    defer { CVPixelBufferUnlockBaseAddress(output, .readOnly) }
+                    guard let from = CVPixelBufferGetBaseAddress(output), CVPixelBufferGetPixelFormatType(output) == kCVPixelFormatType_32BGRA else {
+                        throw AIError.failed
+                    }
+                    let outRow = CVPixelBufferGetBytesPerRow(output)
+                    let columns = min(step, width - left) * 2, rows = min(step, height - top) * 2
+                    result.withUnsafeMutableBytes { bytes in
+                        guard let to = bytes.baseAddress else { return }
+                        for y in 0..<rows {
+                            memcpy(to + (top * 2 + y) * row + left * 8, from + (y + 2 * p) * outRow + 2 * p * 4, columns * 4)
+                        }
+                    }
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: result as CFData) else { return nil }
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        return CGImage(width: width * 2, height: height * 2, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row, space: space,
+                       bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+
+    /// White where the AI's detail is used. Text is left out, faces get a little less.
+    private func mask(_ insight: PhotoInsight, amount: CGFloat, size: CGSize) -> CIImage? {
+        let width = 512, height = max(16, Int(512 * size.height / size.width))
+        guard let grey = CGColorSpace(name: CGColorSpace.linearGray),
+              let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: grey,
+                                     bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+        func fill(_ box: CGRect, grow: CGFloat, _ value: CGFloat) {
+            let r = CGRect(x: box.minX * CGFloat(width), y: box.minY * CGFloat(height), width: box.width * CGFloat(width), height: box.height * CGFloat(height))
+            canvas.setFillColor(gray: value, alpha: 1)
+            canvas.fill(r.insetBy(dx: -grow, dy: -grow))
+        }
+        fill(CGRect(x: 0, y: 0, width: 1, height: 1), grow: 0, amount)
+        for face in insight.faces { fill(face, grow: 3, min(amount, 0.5)) }
+        for text in insight.text { fill(text, grow: 3, 0) }
+        guard let image = canvas.makeImage() else { return nil }
+        return CIImage(cgImage: image).clampedToExtent().applyingGaussianBlur(sigma: 1.5)
+            .cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+            .transformed(by: CGAffineTransform(scaleX: size.width / CGFloat(width), y: size.height / CGFloat(height)))
+    }
+
+    // MARK: Light and colour
+
+    static let cubeSize = 48
+    private static let weights = SIMD3<Float>(0.2126, 0.7152, 0.0722)
+
+    private func smallPixels(_ image: CIImage, _ side: Int) -> [SIMD3<Float>] {
+        let e = image.extent
+        let small = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)).clampedToExtent()
+            .applyingGaussianBlur(sigma: Double(max(e.width, e.height)) / Double(side) / 3)
+            .transformed(by: CGAffineTransform(scaleX: CGFloat(side) / e.width, y: CGFloat(side) / e.height))
+        var values = [SIMD4<Float>](repeating: .zero, count: side * side)
+        values.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
+            context.render(small, toBitmap: base, rowBytes: side * 16, bounds: CGRect(x: 0, y: 0, width: side, height: side), format: .RGBAf, colorSpace: space)
+        }
+        return values.map { v in
+            let c = SIMD3<Float>(v.x, v.y, v.z)
+            return pointwiseMin(pointwiseMax(c, .zero), .one)
+        }
+    }
+
+    /// Taking off haze makes a photo darker. This many stops bring it back.
+    private func giveBack(before: CIImage, after: CIImage) -> Float {
+        func middle(_ image: CIImage) -> Float {
+            let levels = smallPixels(image, 64).map { log2(max(PhotoPlan.light(($0 * AIFinisher.weights).sum()), 0.0004)) }.sorted()
+            return levels[levels.count / 2]
+        }
+        return min(max(middle(before) - middle(after), 0), 0.8)
+    }
+
+    private static func brighter(_ c: SIMD3<Float>, _ stops: Float) -> SIMD3<Float> {
+        guard stops > 0.01 else { return c }
+        let gain = exp2(stops)
+        return SIMD3(min(PhotoPlan.normal(PhotoPlan.light(c.x) * gain), 1), min(PhotoPlan.normal(PhotoPlan.light(c.y) * gain), 1),
+                     min(PhotoPlan.normal(PhotoPlan.light(c.z) * gain), 1))
+    }
+
+    /// The model looks at a small picture and says how to mix the three tables.
+    func toneWeights(_ small: [SIMD3<Float>]) throws -> [Float] {
+        var made: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 256, 256, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [String: Any]()] as CFDictionary, &made)
+        guard let buffer = made, small.count == 256 * 256 else { throw AIError.failed }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        let base = CVPixelBufferGetBaseAddress(buffer)!, row = CVPixelBufferGetBytesPerRow(buffer)
+        for y in 0..<256 {
+            let line = (base + y * row).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<256 {
+                let c = small[y * 256 + x]
+                line[x * 4] = UInt8(c.z * 255 + 0.5)
+                line[x * 4 + 1] = UInt8(c.y * 255 + 0.5)
+                line[x * 4 + 2] = UInt8(c.x * 255 + 0.5)
+                line[x * 4 + 3] = 255
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        let features = try MLDictionaryFeatureProvider(dictionary: ["photo": MLFeatureValue(pixelBuffer: buffer)])
+        guard let output = try model("ToneBrain").prediction(from: features).featureValue(for: "weights")?.multiArrayValue, output.count == 3 else {
+            throw AIError.failed
+        }
+        return (0..<3).map { output[$0].floatValue }
+    }
+
+    /// One colour through the mixed 33-point table.
+    private static func look(up c: SIMD3<Float>, in table: [SIMD3<Float>]) -> SIMD3<Float> {
+        let n = 33
+        let p = pointwiseMin(pointwiseMax(c, .zero), .one) * Float(n - 1)
+        let i = SIMD3<Int>(min(Int(p.x), n - 2), min(Int(p.y), n - 2), min(Int(p.z), n - 2))
+        let f = p - SIMD3<Float>(Float(i.x), Float(i.y), Float(i.z))
+        func at(_ r: Int, _ g: Int, _ b: Int) -> SIMD3<Float> { table[((i.z + b) * n + i.y + g) * n + i.x + r] }
+        func line(_ g: Int, _ b: Int) -> SIMD3<Float> {
+            let a = at(0, g, b), d = at(1, g, b)
+            return a + (d - a) * f.x
+        }
+        let low0 = line(0, 0), low1 = line(1, 0), high0 = line(0, 1), high1 = line(1, 1)
+        let low = low0 + (low1 - low0) * f.y, high = high0 + (high1 - high0) * f.y
+        return low + (high - low) * f.z
+    }
+
+    private func toneCube(for photo: CIImage, insight: PhotoInsight, stops: Float, strength: Float) throws -> [Float]? {
+        let size = 33 * 33 * 33
+        guard strength > 0 || stops > 0.01 else { return nil }
+        let small = smallPixels(photo, 256).map { AIFinisher.brighter($0, stops) }
+        var table: [SIMD3<Float>] = []
+        if strength > 0, tables.count == size * 9 {
+            let w = try toneWeights(small)
+            table.reserveCapacity(size)
+            for i in 0..<size {
+                var c = SIMD3<Float>.zero
+                for k in 0..<3 {
+                    let at = (k * size + i) * 3
+                    c += SIMD3(tables[at], tables[at + 1], tables[at + 2]) * w[k]
+                }
+                table.append(pointwiseMin(pointwiseMax(c, .zero), .one))
+            }
+        }
+        func toned(_ c: SIMD3<Float>) -> SIMD3<Float> { table.isEmpty ? c : c + (AIFinisher.look(up: c, in: table) - c) * strength }
+
+        // A face keeps its own brightness and skin colour.
+        var gamma: Float = 1, tint = SIMD3<Float>.one
+        if !table.isEmpty, let face = insight.faces.max(by: { $0.width < $1.width }) {
+            var before: [SIMD3<Float>] = []
+            for y in 0..<256 {
+                for x in 0..<256 {
+                    let u = (CGFloat(x) + 0.5) / 256, v = 1 - (CGFloat(y) + 0.5) / 256
+                    if face.insetBy(dx: face.width * 0.15, dy: face.height * 0.1).contains(CGPoint(x: u, y: v)) { before.append(small[y * 256 + x]) }
+                }
+            }
+            if before.count > 8 {
+                func middle(_ list: [SIMD3<Float>]) -> SIMD3<Float> {
+                    let sorted = list.sorted { ($0 * AIFinisher.weights).sum() < ($1 * AIFinisher.weights).sum() }
+                    let part = sorted[(sorted.count / 3)..<max(sorted.count * 2 / 3, sorted.count / 3 + 1)]
+                    return part.reduce(.zero, +) / Float(part.count)
+                }
+                let a = middle(before), b = middle(before.map(toned))
+                let la = (a * AIFinisher.weights).sum(), lb = (b * AIFinisher.weights).sum()
+                if lb < la, lb > 0.02, la < 0.95 { gamma = min(max(log(la * 1.02) / log(lb), 0.75), 1) }
+                if a.y > 0.03, b.y > 0.03, b.x > 0.03, b.z > 0.02 {
+                    let red = pow((a.x / a.y) / (b.x / b.y), 0.8), blue = pow((a.z / a.y) / (b.z / b.y), 0.8)
+                    tint = SIMD3(min(max(red, 0.9), 1.1), 1, min(max(blue, 0.85), 1.2))
+                }
+            }
+        }
+
+        let n = AIFinisher.cubeSize
+        var values: [Float] = []
+        values.reserveCapacity(n * n * n * 4)
+        for b in 0..<n {
+            for g in 0..<n {
+                for r in 0..<n {
+                    let start = SIMD3<Float>(Float(r), Float(g), Float(b)) / Float(n - 1)
+                    var c = toned(AIFinisher.brighter(start, stops))
+                    let level = max((c * AIFinisher.weights).sum(), 0.001)
+                    if gamma < 1 { c *= pow(level, gamma - 1) }
+                    // White stays white, the correction is for skin and everything of that brightness.
+                    let part = 1 - level * level * level
+                    c *= SIMD3<Float>.one + (tint - SIMD3<Float>.one) * part
+                    c = pointwiseMin(pointwiseMax(c, .zero), .one)
+                    values += [c.x, c.y, c.z, 1]
+                }
+            }
+        }
+        return values
+    }
+}

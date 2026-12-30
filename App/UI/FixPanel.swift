@@ -1,8 +1,10 @@
+import PhotosUI
 import SwiftUI
 
 /// Repairs what the lens does wrong, before log and LUT.
 struct FixPanel: View {
     @ObservedObject var engine: CameraEngine
+    @State private var picked: [PhotosPickerItem] = []
 
     var body: some View {
         VStack(spacing: 12) {
@@ -32,20 +34,8 @@ struct FixPanel: View {
             PanelSlider(title: "Dehaze", value: Binding(get: { engine.dehaze }, set: { engine.setDehaze($0 < 0.03 ? 0 : $0) }),
                         range: 0...1, text: "\(Int((engine.dehaze * 100).rounded()))")
 
-            HStack(spacing: 10) {
-                Toggle("Enhance", isOn: Binding(get: { engine.enhance }, set: { engine.setEnhance($0) }))
-                    .labelsHidden()
-                    .tint(.yellow)
-                    .scaleEffect(0.85)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Enhance").fontWeight(.semibold)
-                    Text(engine.enhanceText).font(.caption).foregroundStyle(.white.opacity(0.7))
-                }
-                Spacer(minLength: 0)
-            }
-            .font(.footnote)
-            .padding(.horizontal, 16)
-            .disabled(engine.isRecording)
+            if hasAI { aiRow }
+            if !engine.usesAI { enhanceRow }
 
             if engine.mode != .photo, engine.stabilization, !engine.stabilizes {
                 Text("Stabilization is off on this lens while Spot Fix is on.")
@@ -54,6 +44,55 @@ struct FixPanel: View {
             }
         }
         .foregroundStyle(.white)
+        .onChange(of: picked) { _, items in
+            guard !items.isEmpty else { return }
+            picked = []
+            engine.enhanceOld(items)
+        }
+    }
+
+    /// The AI does not work on log photos and ProRAW.
+    private var hasAI: Bool { engine.mode == .photo && engine.ai != nil && !engine.usesPhotoRaw && !engine.usesPhotoLog }
+
+    private var aiRow: some View {
+        HStack(spacing: 10) {
+            Toggle("AI Enhance", isOn: Binding(get: { engine.aiEnhance }, set: { engine.setAIEnhance($0) }))
+                .labelsHidden()
+                .tint(.yellow)
+                .scaleEffect(0.85)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("AI Enhance").fontWeight(.semibold)
+                Text("Detail, colour, haze, noise. 48 MP").font(.caption).foregroundStyle(.white.opacity(0.7))
+            }
+            Spacer(minLength: 0)
+            PhotosPicker(selection: $picked, maxSelectionCount: 10, matching: .images, preferredItemEncoding: .current) {
+                Text("Old photo")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 14)
+                    .frame(height: 34)
+                    .background(Color.yellow, in: Capsule())
+            }
+        }
+        .font(.footnote)
+        .padding(.horizontal, 16)
+    }
+
+    private var enhanceRow: some View {
+        HStack(spacing: 10) {
+            Toggle("Enhance", isOn: Binding(get: { engine.enhance }, set: { engine.setEnhance($0) }))
+                .labelsHidden()
+                .tint(.yellow)
+                .scaleEffect(0.85)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Enhance").fontWeight(.semibold)
+                Text(engine.enhanceText).font(.caption).foregroundStyle(.white.opacity(0.7))
+            }
+            Spacer(minLength: 0)
+        }
+        .font(.footnote)
+        .padding(.horizontal, 16)
+        .disabled(engine.isRecording)
     }
 }
 

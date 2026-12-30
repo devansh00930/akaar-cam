@@ -1,5 +1,7 @@
 import AVFoundation
 import Foundation
+import PhotosUI
+import SwiftUI
 
 /// Where the calibration is right now.
 enum CalibrationStep: Equatable {
@@ -56,6 +58,9 @@ extension CameraEngine {
     /// ProRAW files stay as the camera made them.
     var usesEnhance: Bool { enhance && !(mode == .photo && usesPhotoRaw) }
 
+    /// The photo AI, for normal photos only.
+    var usesAI: Bool { aiEnhance && ai != nil && mode == .photo && !usesPhotoRaw && !usesPhotoLog }
+
     var enhanceText: String {
         if mode == .photo, usesPhotoRaw { return "Not for ProRAW" }
         let isFlat = mode == .photo ? usesPhotoLog : !savesLook
@@ -88,6 +93,18 @@ extension CameraEngine {
         let format = device.activeFormat
         let corrected = format.geometricDistortionCorrectedVideoFieldOfView
         return device.isGeometricDistortionCorrectionEnabled && corrected > 0 ? corrected : format.videoFieldOfView
+    }
+
+    /// Photos from the library, for the AI. The old photo stays as it is, a new one is saved.
+    func enhanceOld(_ items: [PhotosPickerItem]) {
+        Task { @MainActor in
+            for item in items {
+                guard let data = try? await item.loadTransferable(type: Data.self), ai?.add(data) == true else {
+                    message = "This photo could not be opened."
+                    continue
+                }
+            }
+        }
     }
 
     // MARK: Calibration
