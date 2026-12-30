@@ -31,12 +31,12 @@ struct PhotoUniforms {
 struct PhotoRepair {
     let fixer: PhotoFixer
     var fix = LensFix()
-    var haze: Float = 0
+    var dehaze: Float = 0        // the slider
     var enhance = false
     /// A log photo keeps its flat light, Enhance only adds detail.
     var keepsLight = false
 
-    var isActive: Bool { fix.uniforms.spot > 0 || haze > 0 || enhance }
+    var isActive: Bool { fix.uniforms.spot > 0 || dehaze > 0 || enhance }
 }
 
 /// Lens fix, dehaze and finishing for full-size photos. Works in strips, so 48 MP fits into memory.
@@ -70,16 +70,17 @@ final class PhotoFixer {
         u.size = SIMD2(Float(width), Float(height))
         u.scale = repair.fix.uniforms.scale
         u.spot = repair.fix.gain == nil ? 0 : repair.fix.uniforms.spot
-        u.haze = repair.haze
         u.isLight = isLight ? 1 : 0
         u.enhance = repair.enhance ? 1 : 0
         u.reach = max(width, height) > 6000 ? 2 : 1
 
         // Everything that needs the whole picture is decided on a small copy.
         var veil = blank, guide = blank
-        if u.haze > 0 || u.enhance > 0 {
+        if repair.dehaze > 0 || u.enhance > 0 {
             guard var small = smallCopy(image, extent: extent, space: input, isLight: isLight) else { return nil }
             let seenBefore = small.light
+            let levels = small.light.map { max(0.2126 * $0.x + 0.7152 * $0.y + 0.0722 * $0.z, 0) }.sorted()
+            u.haze = hazePart(slider: repair.dehaze, dark: levels[levels.count / 200], mean: levels.reduce(0, +) / Float(levels.count))
             if u.haze > 0 {
                 let haze = PhotoPlan.veil(light: small.light, width: small.width, height: small.height)
                 var pixels: [Float16] = []

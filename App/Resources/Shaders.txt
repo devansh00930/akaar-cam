@@ -888,7 +888,7 @@ kernel void finishPhoto(device const float4 *in              [[buffer(0)]],
             if (u.grain > 0.0f) {
                 // Little in bright parts, more in the middle and in the dark, half on skin
                 float amount = u.grain * mix(0.026f, 0.011f, smoothstep(-3.2f, -0.6f, now)) * smoothstep(-10.0f, -6.5f, now) * (1.0f - 0.5f * skin);
-                light *= exp2(amount * 3.6f * filmGrain(uint2(gid.x, uint(float(gid.y) + u.top)), u.reach, uint(u.size.x) + uint(max(u.lift + 1.0f, 0.0f) * 100000.0f)));
+                light *= exp2(amount * 2.7f * filmGrain(uint2(gid.x, uint(float(gid.y) + u.top)), u.reach, uint(u.size.x) + uint(max(u.lift + 1.0f, 0.0f) * 100000.0f)));
             }
         }
         result = u.isLight > 0.5f ? logOf(light) : lightToNormal(light);

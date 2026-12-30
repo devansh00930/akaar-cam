@@ -103,6 +103,7 @@ final class CameraEngine: NSObject, ObservableObject {
     private var veilMaker: VeilMaker?                      // dataQueue
     private var wallMeter: WallMeter?                      // dataQueue
     private var guideMaker: GuideMaker?                    // dataQueue
+    private let hazeMeter = HazeMeter()                    // dataQueue
     private var simpleLUT: MTLTexture?                     // main, Natural with a little more colour
     private var fixedISO: Float = 0                        // main
     private var rotation: AVCaptureDevice.RotationCoordinator?
@@ -184,7 +185,7 @@ final class CameraEngine: NSObject, ObservableObject {
         enhance = defaults.object(forKey: "enhance") as? Bool ?? true
         saveLUTInVideo = defaults.bool(forKey: "saveLUTInVideo")
         simple = defaults.bool(forKey: "simple")
-        lockWhenRecording = defaults.object(forKey: "lockWhenRecording") as? Bool ?? true
+        lockWhenRecording = defaults.object(forKey: "lockWhenRecording") as? Bool ?? false
         photoSize = PhotoSize(rawValue: defaults.string(forKey: "photoSize") ?? "") ?? .standard
         photoRaw = defaults.bool(forKey: "photoRaw")
         photoLog = defaults.bool(forKey: "photoLog")
@@ -1064,6 +1065,7 @@ final class CameraEngine: NSObject, ObservableObject {
             backdropMaker?.reset()
             veilMaker?.reset()
             guideMaker?.reset()
+            hazeMeter.reset()
         }
         zoom = 1
         // A new lens starts in auto.
@@ -1143,8 +1145,18 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
+    /// Simple works like the normal camera, which always follows the light.
+    private var locksTake: Bool { lockWhenRecording && !simple }
+
     /// Keeps exposure, white balance and (in Shutter mode) ISO still during a take.
-    private func lockForTake() {
+    /// Waits until the camera has found the right light and colour, otherwise the whole clip has a wrong tint.
+    private func lockForTake(waits: Int = 8) {
+        if waits > 0, let device, device.isAdjustingExposure || device.isAdjustingWhiteBalance {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                if self.isRecording, self.locksTake { self.lockForTake(waits: waits - 1) }
+            }
+            return
+        }
         withDevice { device in
             if exposureMode == .auto, device.isExposureModeSupported(.locked) { device.exposureMode = .locked }
             if autoWhiteBalance, device.isWhiteBalanceModeSupported(.locked) { device.whiteBalanceMode = .locked }
@@ -1226,7 +1238,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 device.focusPointOfInterest = sensorPoint
                 device.focusMode = .continuousAutoFocus
             }
-            if exposureMode == .auto, !(isRecording && lockWhenRecording), device.isExposurePointOfInterestSupported,
+            if exposureMode == .auto, !(isRecording && locksTake), device.isExposurePointOfInterestSupported,
                device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposurePointOfInterest = sensorPoint
                 device.exposureMode = .continuousAutoExposure
@@ -1256,7 +1268,7 @@ final class CameraEngine: NSObject, ObservableObject {
         isLocked = false
         withDevice { device in
             if autoFocus, device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
-            if exposureMode == .auto, !(isRecording && lockWhenRecording),
+            if exposureMode == .auto, !(isRecording && locksTake),
                device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposureMode = .continuousAutoExposure
             }
@@ -1357,8 +1369,11 @@ final class CameraEngine: NSObject, ObservableObject {
                 if enhance {
                     if simpleLUT == nil, let table = luts.table(for: natural) {
                         var more = Edits()
-                        more[.vibrance] = 0.25
-                        more[.contrast] = 0.08
+                        // Measured next to the iPhone's own picture: a little darker, so white clothes and walls keep detail.
+                        more[.vibrance] = 0.3
+                        more[.contrast] = 0.06
+                        more[.exposure] = -0.14
+                        more[.highlights] = -0.35
                         if case .float(let size, let rgb) = more.combined(with: table, strength: 1) {
                             simpleLUT = LUTStore.texture(size: size, rgb: rgb, device: processor.device)
                         }
@@ -1496,7 +1511,7 @@ final class CameraEngine: NSObject, ObservableObject {
         isRecording = true
         recordSeconds = 0
         recordStart = Date()
-        if lockWhenRecording { lockForTake() }
+        if locksTake { lockForTake() }
         if usesRaw { setRawTarget(5) }
         dataQueue.async { [self] in
             do {
@@ -1703,7 +1718,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 lock.lock()
                 let fix = self.fix
                 lock.unlock()
-                repair = PhotoRepair(fixer: photoFixer, fix: fix, haze: fix.uniforms.haze, enhance: usesEnhance, keepsLight: usesPhotoLog)
+                repair = PhotoRepair(fixer: photoFixer, fix: fix, dehaze: fix.dehaze, enhance: usesEnhance, keepsLight: usesPhotoLog)
             }
             if usesPhotoLog {
                 DispatchQueue.global(qos: .userInitiated).async {
@@ -1820,7 +1835,7 @@ final class CameraEngine: NSObject, ObservableObject {
             fixedISO = device.iso
             updateFix()
         }
-        if exposureMode == .shutter, !(isRecording && lockWhenRecording) {
+        if exposureMode == .shutter, !(isRecording && locksTake) {
             // iOS has no shutter priority, so ISO is moved towards the metered level here.
             let offset = device.exposureTargetOffset
             if abs(offset) > 0.15, offset.isFinite {
@@ -1950,9 +1965,12 @@ extension CameraEngine {
         if behind { lastBehind = Date() }
         let strained = isHotForFrames || Date().timeIntervalSince(lastBehind) < 4
         lock.unlock()
-        if fix.uniforms.haze > 0 {
+        if fix.dehaze > 0 { fix.uniforms.haze = hazeMeter.part(source, slider: fix.dehaze) }
+        if fix.uniforms.haze > 0.002 {
             fix.veil = veilMaker?.veil(for: source, every: strained ? 8 : 2)
             if fix.veil == nil { fix.uniforms.haze = 0 }
+        } else {
+            fix.uniforms.haze = 0
         }
         if fix.uniforms.crisp > 0 {
             fix.guide = guideMaker?.guide(for: source, fix: fix, every: strained ? 4 : 1)

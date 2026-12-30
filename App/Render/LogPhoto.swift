@@ -17,15 +17,43 @@ enum LogPhoto {
             filter.extendedDynamicRangeAmount = 2
             if filter.isLocalToneMapSupported { filter.localToneMapAmount = 0 }
             if filter.isContrastSupported { filter.contrastAmount = 0 }
+            // Apple stores ProRAW darker than it shows it. The log photo gets the brightness of the normal photo.
+            let stops = filter.isLocalToneMapSupported ? brightness(of: dng, like: filter) : 0
+            func lit(_ image: CIImage) -> CIImage {
+                stops == 0 ? image : image.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: stops])
+            }
             if let repair, repair.isActive {
                 let turn = filter.orientation
                 filter.orientation = .up
-                guard let image = filter.outputImage, let picture = repair.fixer.run(image, repair: repair, isLight: true) else { return nil }
+                guard let image = filter.outputImage, let picture = repair.fixer.run(lit(image), repair: repair, isLight: true) else { return nil }
                 return write(CIImage(cgImage: picture).oriented(turn), properties: filter.properties)
             }
-            guard let image = filter.outputImage, let picture = encode(image) else { return nil }
+            guard let image = filter.outputImage, let picture = encode(lit(image)) else { return nil }
             return write(CIImage(cgImage: picture), properties: filter.properties)
         }
+    }
+
+    /// How many stops the finished photo is brighter than the plain light in the file.
+    static func brightness(of dng: Data, like plain: CIRAWFilter) -> Float {
+        guard let finished = CIRAWFilter(imageData: dng, identifierHint: "com.adobe.raw-image"),
+              let normal = CGColorSpace(name: CGColorSpace.sRGB), let linear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) else { return 0 }
+        func levels(_ image: CIImage?, _ space: CGColorSpace) -> [Float]? {
+            guard let image, image.extent.width > 16, image.extent.height > 16 else { return nil }
+            let e = image.extent, n = 96
+            let small = image.clampedToExtent()
+                .transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+                .applyingGaussianBlur(sigma: Double(e.width) / 200)
+                .transformed(by: CGAffineTransform(scaleX: CGFloat(n) / e.width, y: CGFloat(n) / e.height))
+            var pixels = [Float](repeating: 0, count: n * n * 4)
+            context.render(small, toBitmap: &pixels, rowBytes: n * 16, bounds: CGRect(x: 0, y: 0, width: n, height: n), format: .RGBAf, colorSpace: space)
+            return (0..<n * n).map { 0.2126 * pixels[$0 * 4] + 0.7152 * pixels[$0 * 4 + 1] + 0.0722 * pixels[$0 * 4 + 2] }
+        }
+        guard let shown = levels(finished.outputImage, normal), let light = levels(plain.outputImage, linear) else { return 0 }
+        var ratios: [Float] = []
+        for (a, b) in zip(shown, light) where a > 0.12 && a < 0.85 && b > 0.0005 { ratios.append(log2(PhotoPlan.light(a) / b)) }
+        guard ratios.count > 200 else { return 0 }
+        ratios.sort()
+        return min(max(ratios[ratios.count / 2], 0), 3)
     }
 
     /// Log value for every possible half-precision number.

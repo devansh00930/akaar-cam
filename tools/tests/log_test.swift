@@ -42,3 +42,11 @@ for (index, c) in patches.enumerated() {
 }
 print(name, String(format: "worst %.3f", worst), worst < 0.03 && image.width == 384 ? "LOG PHOTO OK" : "LOG PHOTO OFF")
 }
+
+// The plain file is shown about as bright as it is, so the brightness match must be a small, sane number.
+do {
+    let filter = CIRAWFilter(imageData: dng, identifierHint: "com.adobe.raw-image")!
+    filter.boostAmount = 0
+    let stops = LogPhoto.brightness(of: dng, like: filter)
+    print("log photo brightness match:", stops, stops >= 0 && stops < 2.5 ? "LOG PHOTO OK" : "error")
+}

@@ -21,8 +21,8 @@ struct PhotoPlan {
         let range = max(bright - dark, 1)
 
         // iOS exposes well most of the time, so this only helps where the picture is clearly too dark or too bright.
-        let wanted = log2(Float(0.16)) - middle
-        lift = min(max(wanted * 0.32, -0.12), 0.55)
+        let wanted = log2(Float(0.2)) - middle
+        lift = min(max(wanted * 0.38, -0.06), 0.6)
         if middle < -6.5 { lift *= 0.5 }                                  // night stays night
         if part(0.98) > 1.2, lift > 0 { lift *= 0.6 }                     // keep the sky
         // Taking off haze makes the picture darker. That is given back, only the contrast stays.
@@ -32,7 +32,7 @@ struct PhotoPlan {
 
         // The darkest part of the picture becomes nearly black, but only a grey haze is taken off.
         let floor = PhotoPlan.normal(exp2(part(0.004)))
-        black = min(max(floor - 0.012, 0) * 0.45, 0.025)
+        black = min(max(floor - 0.03, 0) * 0.35, 0.02)
         let colour = light.map { c -> Float in
             let high = max(c.x, c.y, c.z)
             return high > 0.004 ? (high - min(c.x, c.y, c.z)) / high : 0

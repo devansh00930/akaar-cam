@@ -75,7 +75,7 @@ extension CameraEngine {
                     zoom: Float(device.videoZoomFactor), aspect: mode == .photo || (usesRaw && !isRawCut) ? 0.75 : 9.0 / 16.0,
                     cut: isRawCut ? 3840.0 / 4032.0 : 1)
             }
-            fix.uniforms.haze = hazePart(dehaze)
+            fix.dehaze = dehaze
         }
         if usesEnhance, mode != .photo {
             fix.enhance(flat: !savesLook, iso: device?.iso ?? 100, isClean: noiseReduction)

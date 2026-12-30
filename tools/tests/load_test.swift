@@ -73,7 +73,7 @@ for (name, calm, blur) in [("plain", false, false), ("noise reduction", true, fa
         var fix = LensFix()
         if name.hasSuffix("fix") {
             fix.gain = gain
-            fix.uniforms = FixUniforms(scale: SIMD2(1, 0.75), spot: 1, haze: hazePart(0.25))
+            fix.uniforms = FixUniforms(scale: SIMD2(1, 0.75), spot: 1, haze: 0.04)
             fix.veil = veils.veil(for: .video(input, clean), every: 2)
         }
         if name.contains("enhance") {

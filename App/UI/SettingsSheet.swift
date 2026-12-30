@@ -21,7 +21,7 @@ struct SettingsSheet: View {
                         Text("Keep faces and text inside the dashed box. The guide is not recorded.")
                     }
                     Section {
-                        Toggle("Lock exposure while recording", isOn: $engine.lockWhenRecording)
+                        if !engine.simple { Toggle("Lock light and color while recording", isOn: $engine.lockWhenRecording) }
                         if !engine.simple { Toggle("Save LUT and edits in video", isOn: $engine.saveLUTInVideo) }
                     } footer: {
                         if !engine.simple {

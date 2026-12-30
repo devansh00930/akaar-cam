@@ -171,7 +171,7 @@ do {
     } }
     let lamp = CIImage(bitmapData: Data(pixels), bytesPerRow: w * 4, size: CGSize(width: w, height: h), format: .RGBA8, colorSpace: p3)
     let data = try CIContext().heif10Representation(of: lamp, colorSpace: p3, options: [:])
-    let done = PhotoGrader.grade(data, table: nil, strength: 1, repair: PhotoRepair(fixer: fixer, haze: 0.04, enhance: true))!
+    let done = PhotoGrader.grade(data, table: nil, strength: 1, repair: PhotoRepair(fixer: fixer, dehaze: 0.25, enhance: true))!
     let after = CIImage(data: done)!
     let bright = value(after, 0.5 + 113.0 / 1024, 0.5, 3, space: p3), dark = value(after, 0.5 + 138.0 / 1024, 0.5, 3, space: p3)
     print("P3 red before 0.97/0.89, green 0.08 | after", bright, dark)
@@ -182,7 +182,7 @@ do {
     let grey = CIImage(color: CIColor(red: 0.6, green: 0.6, blue: 0.6, colorSpace: srgb)!).cropped(to: CGRect(x: 0, y: 0, width: 1024, height: 768))
     let data = photo(grey, turn: 6, glow: true)
     let wide = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
-    guard let done = PhotoGrader.grade(data, table: nil, strength: 1, repair: PhotoRepair(fixer: fixer, haze: 0.001)),
+    guard let done = PhotoGrader.grade(data, table: nil, strength: 1, repair: PhotoRepair(fixer: fixer, dehaze: 0.01)),
           CGImageSourceCreateWithData(data as CFData, nil).flatMap({ CGImageSourceCopyPropertiesAtIndex($0, 0, nil) }).map({ print("notes", ($0 as NSDictionary)["{MakerApple}"] ?? "none") }) != nil,
           let a = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]), let b = CIImage(data: done, options: [.expandToHDR: true]) else { print("error: hdr"); exit(1) }
     let source = CGImageSourceCreateWithData(done as CFData, nil)!
@@ -200,7 +200,7 @@ files += (1...5).map { URL(fileURLWithPath: "build/samples/\($0).jpg") }
 for (index, file) in files.enumerated() {
     guard let data = try? Data(contentsOf: file), let before = CIImage(data: data, options: [.applyOrientationProperty: true]) else { continue }
     let began = Date()
-    guard let done = PhotoGrader.grade(data, table: nil, strength: 1, repair: PhotoRepair(fixer: fixer, haze: hazePart(0.25), enhance: true)),
+    guard let done = PhotoGrader.grade(data, table: nil, strength: 1, repair: PhotoRepair(fixer: fixer, dehaze: 0.25, enhance: true)),
           let after = CIImage(data: done) else { check(false, "enhance \(file.lastPathComponent)"); continue }
     print("enhanced", file.lastPathComponent, before.extent.width, before.extent.height, String(format: "in %.1f s", Date().timeIntervalSince(began)))
     let size = max(before.extent.width, before.extent.height), k = 700 / size
@@ -225,7 +225,7 @@ func cube(_ edits: Edits) -> MTLTexture {
     t.replace(region: MTLRegionMake3D(0, 0, 0, n, n, n), mipmapLevel: 0, slice: 0, withBytes: v, bytesPerRow: n * 8, bytesPerImage: n * n * 8)
     return t
 }
-var more = Edits(); more[.vibrance] = 0.25; more[.contrast] = 0.08
+var more = Edits(); more[.vibrance] = 0.3; more[.contrast] = 0.06; more[.exposure] = -0.14; more[.highlights] = -0.35
 let plainCube = cube(Edits()), richCube = cube(more)
 func video(_ image: CIImage) -> CVPixelBuffer {
     var made: CVPixelBuffer?
@@ -297,12 +297,28 @@ do {
 // Photo texture and grain at half size, 1:1, before | after
 for (index, file) in files.enumerated() where index == 1 || index == 2 || index == 3 {
     guard let data = try? Data(contentsOf: file), let before = CIImage(data: data),
-          let done = PhotoGrader.grade(data, table: nil, strength: 1, repair: PhotoRepair(fixer: fixer, haze: hazePart(0.25), enhance: true)), let after = CIImage(data: done) else { continue }
+          let done = PhotoGrader.grade(data, table: nil, strength: 1, repair: PhotoRepair(fixer: fixer, dehaze: 0.25, enhance: true)), let after = CIImage(data: done) else { continue }
     let box = CGRect(x: before.extent.midX - 340, y: before.extent.midY - 200, width: 680, height: 460)
     let left = before.cropped(to: box).transformed(by: CGAffineTransform(translationX: -box.minX, y: -box.minY))
     let right = after.cropped(to: box).transformed(by: CGAffineTransform(translationX: -box.minX + 686, y: -box.minY))
     try? CIContext().jpegRepresentation(of: right.composited(over: left), colorSpace: srgb, options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.9])?
         .write(to: URL(fileURLWithPath: "build/test/person_crop_\(index).jpg"))
+}
+
+// Dehaze: a clear picture is left alone, a hazy one gets its black back
+do {
+    let clear = hazePart(slider: 0.25, dark: 0.012, mean: 0.5), hazy = hazePart(slider: 0.25, dark: 0.1, mean: 1.2)
+    print("haze part clear", clear, "hazy", hazy, "slider 0:", hazePart(slider: 0, dark: 0.1, mean: 1))
+    check(clear == 0 && hazy > 0.08 && hazy < 0.12, "haze is measured")
+    let clean = CIImage(contentsOf: files[1])!
+    let meterA = HazeMeter(), meterB = HazeMeter()
+    let a = meterA.part(.video(video(clean), nil), slider: 0.25)
+    let grey = CIImage(color: CIColor(red: 0.42, green: 0.42, blue: 0.42)).cropped(to: clean.extent)
+    let fog = grey.applyingFilter("CISourceOverCompositing", parameters: [kCIInputBackgroundImageKey: clean])
+    let mixed = clean.applyingFilter("CIDissolveTransition", parameters: ["inputTargetImage": fog, "inputTime": 0.5])
+    let b = meterB.part(.video(video(mixed), nil), slider: 0.25)
+    print("video haze clear", a, "fog", b)
+    check(b > a + 0.03, "video haze is measured")
 }
 
 // 48 MP must work too
@@ -311,7 +327,7 @@ do {
     let k = 8064 / big.extent.width
     let data = photo(big.transformed(by: CGAffineTransform(scaleX: k, y: k)).cropped(to: CGRect(x: 0, y: 0, width: 8064, height: 6048)), turn: 6)
     let began = Date()
-    let done = PhotoGrader.grade(data, table: nil, strength: 1, repair: PhotoRepair(fixer: fixer, haze: 0.04, enhance: true)).flatMap { CIImage(data: $0) }
+    let done = PhotoGrader.grade(data, table: nil, strength: 1, repair: PhotoRepair(fixer: fixer, dehaze: 0.25, enhance: true)).flatMap { CIImage(data: $0) }
     print("48 MP", done?.extent.size ?? .zero, String(format: "in %.1f s", Date().timeIntervalSince(began)))
     check(done?.extent.height == 8064, "48 MP photo finished")
 }

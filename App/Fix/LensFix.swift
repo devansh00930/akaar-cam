@@ -18,6 +18,7 @@ struct LensFix {
     var gain: MTLTexture?
     var veil: MTLTexture?
     var guide: MTLTexture?
+    var dehaze: Float = 0        // the slider, 0...1. How much is really taken off depends on the picture.
     var uniforms = FixUniforms()
 
     /// Enhance for video. `flat` keeps the light of a log clip as it is and only adds detail.
@@ -44,8 +45,75 @@ struct LensFix {
     }
 }
 
-/// Most of the slider range is useful: 100 takes off a lot, more than a damaged lens usually adds.
-func hazePart(_ slider: Float) -> Float { slider * 0.16 }
+/// The part of the light that is taken off as haze. Real black things give back about 3% of the light around them,
+/// so only what is above that is haze. A clear picture loses nothing, and its shadows stay open.
+func hazePart(slider: Float, dark: Float, mean: Float) -> Float {
+    guard slider > 0, mean > 0.0001 else { return 0 }
+    let measured = max(dark / mean - 0.03, 0) * 1.8 * min(slider / 0.25, 1)
+    return min(measured, 0.16) + max(slider - 0.25, 0) * 0.16
+}
+
+/// Finds out how hazy the video is: how bright its darkest parts are. Call on one serial queue.
+final class HazeMeter {
+    private var frames = 0
+    private var value: Float?
+
+    func reset() {
+        frames = 0
+        value = nil
+    }
+
+    /// Changes slowly, so the picture does not pump.
+    func part(_ source: FrameSource, slider: Float) -> Float {
+        frames += 1
+        if value == nil || frames % 12 == 0, let seen = measure(source) {
+            value = value.map { $0 + (seen - $0) * 0.15 } ?? seen
+        }
+        return hazePart(slider: slider, dark: value ?? 0.03, mean: 1)
+    }
+
+    /// The darkest part of the picture compared with its average.
+    private func measure(_ source: FrameSource) -> Float? {
+        let buffer: CVPixelBuffer, isWide: Bool
+        switch source {
+        case .video(let b, _): (buffer, isWide) = (b, true)
+        case .normal(let b): (buffer, isWide) = (b, false)
+        case .log: return nil
+        }
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return nil }
+        let row = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        let width = CVPixelBufferGetWidthOfPlane(buffer, 0), height = CVPixelBufferGetHeightOfPlane(buffer, 0)
+        var light: [Float] = []
+        light.reserveCapacity(48 * 27)
+        for j in 0..<27 {
+            for i in 0..<48 {
+                let x = (2 * i + 1) * width / 96, y = (2 * j + 1) * height / 54
+                var sum: Float = 0
+                for dy in 0..<4 {
+                    let line = base + min(y + dy, height - 1) * row
+                    for dx in 0..<4 {
+                        let at = min(x + dx, width - 1)
+                        sum += isWide ? (Float(line.assumingMemoryBound(to: UInt16.self)[at] >> 6) - 64) / 876
+                                      : Float(line.assumingMemoryBound(to: UInt8.self)[at]) / 255
+                    }
+                }
+                light.append(isWide ? HazeMeter.scene(sum / 16) : PhotoPlan.light(min(max(sum / 16, 0), 1)))
+            }
+        }
+        let mean = light.reduce(0, +) / Float(light.count)
+        guard mean > 0.001 else { return nil }
+        light.sort()
+        return light[light.count / 200] / mean
+    }
+
+    /// HLG back to scene light
+    static func scene(_ value: Float) -> Float {
+        let v = max(value, 0)
+        return (v <= 0.5 ? v * v / 3 : (exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12) * 3.774
+    }
+}
 
 extension FrameProcessor {
     func gainTexture(_ map: SpotMap) -> MTLTexture? {
