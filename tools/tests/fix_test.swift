@@ -201,7 +201,7 @@ func cube(_ edits: Edits) -> MTLTexture {
     d.textureType = .type3D; d.pixelFormat = .rgba16Float; d.width = n; d.height = n; d.depth = n; d.usage = .shaderRead
     let t = processor.device.makeTexture(descriptor: d)!
     var v: [Float16] = []
-    for c in rgb { v += [Float16(c.x), Float16(c.y), Float16(c.z), 1] }
+    for i in stride(from: 0, to: rgb.count, by: 3) { v += [Float16(rgb[i]), Float16(rgb[i + 1]), Float16(rgb[i + 2]), 1] }
     t.replace(region: MTLRegionMake3D(0, 0, 0, n, n, n), mipmapLevel: 0, slice: 0, withBytes: v, bytesPerRow: n * 8, bytesPerImage: n * n * 8)
     return t
 }
