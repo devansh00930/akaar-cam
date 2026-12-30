@@ -131,13 +131,23 @@ for k in 0..<8 { corners += [Float(k & 1), Float((k >> 1) & 1), Float(k >> 2)] }
 let graded = try finisher.finish(jpeg(person), fix: LensFix(), table: LUTTable.float(size: 2, rgb: corners),
                                  effects: PhotoEffects(sharpen: 0.3, vignette: 0.5, blur: 0.5))
 if graded.data.count < 10_000 { fail("LUT and effects") }
-let large = moved(person.transformed(by: CGAffineTransform(scaleX: 4800 / person.extent.width, y: 4800 / person.extent.width)))
-do {
+
+/// Memory in use now and the most so far, the way iOS counts it.
+func memory() -> (Int, Int) {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+    _ = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) } }
+    return (Int(info.phys_footprint / 1_000_000), Int(info.ledger_phys_footprint_peak / 1_000_000))
+}
+AIFinisher.step = { print("AI TEST memory after \($0): now \(memory().0), most \(memory().1) MB") }
+for width in [3024.0, 6048.0] {
+    let large = try autoreleasepool { () -> Data in
+        jpeg(moved(person.transformed(by: CGAffineTransform(scaleX: width / person.extent.width, y: width / person.extent.width))))
+    }
+    context.clearCaches()
+    print("AI TEST large \(width) starts with", memory())
     let began = Date()
-    let result = try finisher.finish(jpeg(large), fix: LensFix(), table: nil, effects: PhotoEffects())
-    print("AI TEST large", large.extent.size, result.summary, Date().timeIntervalSince(began))
-    var use = rusage()
-    getrusage(RUSAGE_SELF, &use)
-    print("AI TEST most memory", use.ru_maxrss / 1_000_000, "MB")
+    let result = try finisher.finish(large, fix: LensFix(), table: nil, effects: PhotoEffects())
+    print("AI TEST large", result.summary, Date().timeIntervalSince(began), "s, memory", memory())
 }
 print("AI TEST done")

@@ -39,6 +39,8 @@ final class AIFinisher {
     }()
     /// The graphics chip is busy with the camera preview, the Neural Engine is free.
     static var units = MLComputeUnits.cpuAndNeuralEngine
+    /// Tells the test how much memory each step takes.
+    static var step: ((String) -> Void)?
     static let tile = 512
     static let margin = 16      // a multiple of 16, so the tiles fit together without seams
 
@@ -65,6 +67,7 @@ final class AIFinisher {
             let insight = PhotoBrain.look(at: plain.oriented(turn), context: context)
             if isPaused() { throw AIError.paused }
 
+            AIFinisher.step?("look")
             // 2. Lens spots and haze, on the picture as the sensor saw it.
             var repair = PhotoRepair(fixer: fixer, fix: fix, dehaze: max(fix.dehaze, 0.25))
             // A dark portrait has soft shadows of its own, so there the measuring is more careful.
@@ -74,6 +77,7 @@ final class AIFinisher {
             let photoNow = clean.transformed(by: CGAffineTransform(translationX: -clean.extent.minX, y: -clean.extent.minY))
             if isPaused() { throw AIError.paused }
 
+            AIFinisher.step?("fix")
             let noise = fixer.noiseLevel(of: plain)
             let exif = plain.properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
             let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.floatValue ?? 0
@@ -100,6 +104,7 @@ final class AIFinisher {
                 }
             }
 
+            AIFinisher.step?("detail")
             // 4. Light and colour. A chosen LUT or edit is stronger than the AI's own taste.
             let hazeBack = giveBack(before: plain.oriented(turn), after: photoNow)
             if let cube = try toneCube(for: photoNow, insight: insight, stops: hazeBack, strength: table == nil ? insight.subject.tone : 0) {
@@ -114,6 +119,7 @@ final class AIFinisher {
             guard let data = PhotoGrader.finish(picture, original: photo, properties: plain.properties, table: table, strength: 1, effects: effects, quality: 0.9),
                   !isPaused() else { throw isPaused() ? AIError.paused : AIError.failed }
 
+            AIFinisher.step?("write")
             var words = [insight.subject.rawValue]
             if fixer.lastHaze > 0.03 { words.append("haze removed") }
             if isNoisy { words.append("noise cleaned") }

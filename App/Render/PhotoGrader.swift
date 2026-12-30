@@ -80,8 +80,7 @@ enum PhotoGrader {
         }
         // LUTs are made for sRGB. Without one the photo keeps the wider colours of the iPhone.
         let target = table == nil ? CGColorSpace(name: CGColorSpace.displayP3) ?? space : space
-        guard let rendered = context.createCGImage(output, from: image.extent, format: .RGBA8, colorSpace: target),
-              let picture = opaque(rendered, space: target) else { return nil }
+        guard let picture = render(output, extent: image.extent.integral, space: target) else { return nil }
         // The HDR layer makes bright parts glow on the iPhone screen. It only fits a photo that still looks the same.
         if table == nil, effects.blur == 0, let glow = HDRLayer(original),
            let result = write(picture, properties: cleaned(properties, notes: glow.notes, quality: quality), glow: glow), glow.isGood(in: result) {
@@ -137,11 +136,21 @@ enum PhotoGrader {
         return gradient.cropped(to: extent).applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: image])
     }
 
-    /// The same pixels without a transparency channel.
-    private static func opaque(_ image: CGImage, space: CGColorSpace) -> CGImage? {
-        guard let provider = image.dataProvider else { return nil }
-        return CGImage(width: image.width, height: image.height, bitsPerComponent: 8, bitsPerPixel: 32,
-                       bytesPerRow: image.bytesPerRow, space: space,
+    /// The finished pixels without a transparency channel. Made in strips, so 48 MP does not fill the memory.
+    private static func render(_ image: CIImage, extent: CGRect, space: CGColorSpace) -> CGImage? {
+        let width = Int(extent.width), height = Int(extent.height), row = width * 4, strip = 1024
+        guard width > 0, height > 0, let pixels = malloc(row * height) else { return nil }
+        for top in stride(from: 0, to: height, by: strip) {
+            autoreleasepool {
+                let rows = min(strip, height - top)
+                context.render(image, toBitmap: pixels + top * row, rowBytes: row,
+                               bounds: CGRect(x: extent.minX, y: extent.maxY - CGFloat(top + rows), width: extent.width, height: CGFloat(rows)),
+                               format: .RGBA8, colorSpace: space)
+            }
+        }
+        let data = Data(bytesNoCopy: pixels, count: row * height, deallocator: .free)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row, space: space,
                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
                        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
