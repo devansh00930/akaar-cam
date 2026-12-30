@@ -196,7 +196,7 @@ final class CameraEngine: NSObject, ObservableObject {
             setupError = error.localizedDescription
         }
         super.init()
-        message = setupError ?? (Diagnostics.shared.crashedLastTime
+        message = setupError ?? (Diagnostics.shared.crashedLastTime && ProcessInfo.processInfo.environment["AKAAR_SCREEN"] == nil
             ? "Akaar Cam closed by itself last time. You can send the report: Settings > Send problem report." : nil)
         backLens = lens
         reduceNoise = noiseReduction

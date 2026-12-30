@@ -3,6 +3,11 @@ import SwiftUI
 /// Repairs what the lens does wrong, before log and LUT.
 struct FixPanel: View {
     @ObservedObject var engine: CameraEngine
+    #if targetEnvironment(simulator)
+    private let isTest = true       // no camera there, so photo mode never opens
+    #else
+    private let isTest = false
+    #endif
 
     var body: some View {
         VStack(spacing: 12) {
@@ -32,7 +37,7 @@ struct FixPanel: View {
             PanelSlider(title: "Dehaze", value: Binding(get: { engine.dehaze }, set: { engine.setDehaze($0 < 0.03 ? 0 : $0) }),
                         range: 0...1, text: "\(Int((engine.dehaze * 100).rounded()))")
 
-            if engine.mode == .photo {
+            if engine.mode == .photo || isTest {
                 HStack(spacing: 10) {
                     Toggle("Enhance photos", isOn: Binding(get: { engine.enhance }, set: { engine.setEnhance($0) }))
                         .labelsHidden()

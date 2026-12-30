@@ -74,6 +74,7 @@ final class PhotoFixer {
         var veil = blank, guide = blank
         if u.haze > 0 || u.enhance > 0 {
             guard var small = smallCopy(image, extent: extent, space: input, isLight: isLight) else { return nil }
+            let seenBefore = small.light
             if u.haze > 0 {
                 let haze = PhotoPlan.veil(light: small.light, width: small.width, height: small.height)
                 var pixels: [Float16] = []
@@ -86,7 +87,7 @@ final class PhotoFixer {
                 }
             }
             if u.enhance > 0 {
-                let plan = PhotoPlan(light: small.light, width: small.width, height: small.height)
+                let plan = PhotoPlan(light: small.light, before: seenBefore, width: small.width, height: small.height)
                 u.lift = plan.lift
                 u.squeeze = plan.squeeze
                 u.detail = plan.detail
@@ -205,7 +206,10 @@ final class PhotoFixer {
         descriptor.height = height
         descriptor.usage = .shaderRead
         guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
-        texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: pixels, bytesPerRow: width * bytes)
+        pixels.withUnsafeBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
+            texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: base, bytesPerRow: width * bytes)
+        }
         return texture
     }
 }

@@ -745,6 +745,14 @@ kernel void finishPhoto(device const float4 *in              [[buffer(0)]],
             float base = ab.x * now + ab.y;
             float middle = log2(0.18f);
             float target = middle + (base + u.lift - middle) * u.squeeze + (now - base) * u.detail;
+            // Skin stays soft: between red and yellow, and not a strong colour.
+            float top = max(before.x, 0.0001f), span = max(before.x - before.z, 0.0001f);
+            float hue = (before.y - before.z) / span, rich = span / top;
+            float skin = before.x > before.y && before.y > before.z
+                ? smoothstep(0.08f, 0.22f, hue) * (1.0f - smoothstep(0.62f, 0.8f, hue))
+                  * smoothstep(0.2f, 0.35f, rich) * (1.0f - smoothstep(0.82f, 0.93f, rich)) : 0.0f;
+            edge *= 1.0f - 0.7f * skin;
+            target -= (now - base) * (u.detail - 1.0f) * 0.7f * skin;
             float deep = smoothstep(-9.0f, -5.0f, now);        // the darkest areas are mostly noise
             light *= exp2(mix(u.lift * 0.5f, target - now + edge, deep));
         }

@@ -21,6 +21,7 @@ jobs:
           swift tools/check_shaders.swift App/Resources/Shaders.txt
           SRC="App/Render/FrameProcessor.swift App/Render/NoiseReducer.swift App/Render/BackdropMaker.swift App/Render/PersonMask.swift App/Render/RawDeveloper.swift App/Render/ColorMath.swift App/Render/PhotoGrader.swift App/Render/LogPhoto.swift App/LUT/Thumbnails.swift App/LUT/Edits.swift App/Fix/*.swift"
           mkdir -p build/test; gunzip -c tools/tests/patches.dng.gz > build/test/patches.dng
+          mkdir -p build/samples; i=1; for id in 1015 1027 292 164 1036; do curl -sfL "https://picsum.photos/id/$id/2000/1500.jpg" -o build/samples/$i.jpg || echo "no sample $id"; i=$((i+1)); done
           for t in photo person log load fix; do
             mkdir -p build/run_$t; cp tools/tests/${t}_test.swift build/run_$t/main.swift; cp App/Resources/Shaders.txt build/run_$t/
             swiftc -O build/run_$t/main.swift $SRC -o build/run_$t/run && ./build/run_$t/run || echo "error: test $t failed"

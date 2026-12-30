@@ -115,10 +115,14 @@ func photo(_ image: CIImage, turn: Int, glow: Bool = false) -> Data {
         let w = 512, h = 384
         var bytes = Data(count: w * h)
         for y in 0..<h { for x in 0..<w where x < 128 && y < 96 { bytes[y * w + x] = 255 } }      // top left corner glows
+        let meta = CGImageMetadataCreateMutable()
+        CGImageMetadataRegisterNamespaceForPrefix(meta, "http://ns.apple.com/HDRGainMap/1.0/" as CFString, "HDRGainMap" as CFString, nil)
+        CGImageMetadataSetValueWithPath(meta, nil, "HDRGainMap:HDRGainMapVersion" as CFString, "65536" as CFString)
         CGImageDestinationAddAuxiliaryDataInfo(d, kCGImageAuxiliaryDataTypeHDRGainMap, [
             kCGImageAuxiliaryDataInfoData: bytes,
             kCGImageAuxiliaryDataInfoDataDescription: [kCGImagePropertyPixelFormat: Int(kCVPixelFormatType_OneComponent8), kCGImagePropertyWidth: w,
-                                                       kCGImagePropertyHeight: h, kCGImagePropertyBytesPerRow: w] as [CFString: Any]
+                                                       kCGImagePropertyHeight: h, kCGImagePropertyBytesPerRow: w] as [CFString: Any],
+            kCGImageAuxiliaryDataInfoMetadata: meta
         ] as [CFString: Any] as CFDictionary)
     }
     if !CGImageDestinationFinalize(d) { print("error: test photo") }
@@ -159,6 +163,7 @@ do {
     let data = photo(grey, turn: 6, glow: true)
     let wide = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
     guard let done = PhotoGrader.grade(data, table: nil, strength: 1, repair: PhotoRepair(fixer: fixer, haze: 0.001)),
+          CGImageSourceCreateWithData(data as CFData, nil).flatMap({ CGImageSourceCopyPropertiesAtIndex($0, 0, nil) }).map({ print("notes", ($0 as NSDictionary)["{MakerApple}"] ?? "none") }) != nil,
           let a = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]), let b = CIImage(data: done, options: [.expandToHDR: true]) else { print("error: hdr"); exit(1) }
     let source = CGImageSourceCreateWithData(done as CFData, nil)!
     print("HDR layer kept:", CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil)
@@ -171,13 +176,7 @@ do {
 
 // ---------- 4. Enhance on real photos: before | after ----------
 var files = [URL(fileURLWithPath: "tools/tests/person.jpg")]
-let list = Process(), pipe = Pipe()
-list.executableURL = URL(fileURLWithPath: "/bin/sh")
-list.arguments = ["-c", "find /Library/Developer /Applications/Xcode_16.4.app \\( -path '*SampleContent*' -o -path '*DCIM*' \\) \\( -name 'IMG_00*.JPG' -o -name 'IMG_00*.HEIC' \\) 2>/dev/null | sort -u | awk -F/ '!seen[$NF]++' | head -5"]
-list.standardOutput = pipe
-try? list.run()
-let found = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-files += found.split(separator: "\n").map { URL(fileURLWithPath: String($0)) }
+files += (1...5).map { URL(fileURLWithPath: "build/samples/\($0).jpg") }
 for (index, file) in files.enumerated() {
     guard let data = try? Data(contentsOf: file), let before = CIImage(data: data, options: [.applyOrientationProperty: true]) else { continue }
     let began = Date()

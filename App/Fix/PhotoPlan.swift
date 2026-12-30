@@ -11,19 +11,23 @@ struct PhotoPlan {
     /// Large areas of the picture: base = a * stops + b. Two numbers for each point.
     var guide: [SIMD2<Float>] = []
 
-    /// `light` is the small photo in light, after the lens fix. 18% grey is 0.18.
-    init(light: [SIMD3<Float>], width: Int, height: Int) {
-        let stops = light.map { log2(max(0.2126 * $0.x + 0.7152 * $0.y + 0.0722 * $0.z, 0.0004)) }
+    /// `light` is the small photo in light, after the lens fix, `before` without it. 18% grey is 0.18.
+    init(light: [SIMD3<Float>], before: [SIMD3<Float>], width: Int, height: Int) {
+        func inStops(_ c: SIMD3<Float>) -> Float { log2(max(0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z, 0.0004)) }
+        let stops = light.map(inStops)
         let sorted = stops.sorted()
         func part(_ p: Double) -> Float { sorted[min(sorted.count - 1, Int(Double(sorted.count) * p))] }
         let dark = part(0.02), middle = part(0.5), bright = part(0.98)
         let range = max(bright - dark, 1)
 
         // iOS exposes well most of the time, so this only helps where the picture is clearly too dark or too bright.
-        let wanted = log2(Float(0.15)) - middle
-        lift = min(max(wanted * 0.32, -0.3), 0.55)
+        let wanted = log2(Float(0.16)) - middle
+        lift = min(max(wanted * 0.32, -0.12), 0.55)
         if middle < -6.5 { lift *= 0.5 }                                  // night stays night
         if part(0.98) > 1.2, lift > 0 { lift *= 0.6 }                     // keep the sky
+        // Taking off haze makes the picture darker. That is given back, only the contrast stays.
+        let old = before.map(inStops).sorted()
+        lift += min(max(old[old.count / 2] - middle, 0), 0.8)
         squeeze = min(max(5.8 / range, 0.84), 1.1)
 
         // The darkest part of the picture becomes nearly black, but only a grey haze is taken off.
