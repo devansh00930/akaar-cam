@@ -285,7 +285,7 @@ final class AIFinisher {
                                     c += (SIMD4(d.z, d.y, d.x, 1) - c) * mask.at(left * 2 + x, top * 2 + y)
                                 }
                                 c.clamp(lowerBound: .zero, upperBound: .one)
-                                if let table = colours.baseAddress { c = AIFinisher.look(up: c, table) }
+                                if cube != nil, let table = colours.baseAddress {      // an empty list has an address too c = AIFinisher.look(up: c, table) }
                                 c = c * 255 + 0.5
                                 to[x] = SIMD4(UInt8(c.x), UInt8(c.y), UInt8(c.z), 255)
                             }

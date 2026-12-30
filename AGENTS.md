@@ -57,6 +57,8 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 - Do not run a wide blur on a full-size photo, it needs hundreds of MB. Use the small copy.
 - ToneBrain must stay FLOAT32, half precision changes the colours.
 - Raise dark colours towards the old colour, not by multiplying: dark blue starts to glow.
+- `withUnsafeBufferPointer` of an empty array still has a base address. Check the optional itself.
+- The AI never uses the graphics chip (`usesProcessor`, software `CIContext`, Vision without GPU), because iOS takes it away when the app is closed.
 - No AI detail on text, it makes up letters.
 - Close every `beginConfiguration`, also after an error. An open one crashed 0.5x PHOTO.
 - Do not lock white balance and exposure when Simple recording starts, the video turns yellow.
