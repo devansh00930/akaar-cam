@@ -117,6 +117,10 @@ final class AIQueue: ObservableObject {
         for end in [".photo", ".json", ".lut"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(name + end)) }
     }
 
+    #if targetEnvironment(simulator)
+    func fakeWork() { waiting = 2 }
+    #endif
+
     private static let lutSize = 33
 
     private static func pack(_ table: LUTTable) -> Data {

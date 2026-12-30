@@ -1908,6 +1908,12 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     #if targetEnvironment(simulator)
+    func fakePhotoMode() {
+        mode = .photo
+        message = nil
+        ai?.fakeWork()
+    }
+
     func fakeShot() {
         let pixels = (0..<14_400).map { SIMD4<Float>(Float($0 % 120) / 120, 0.5, 0.4, 1) }
         lastShot = Shot(id: "", isVideo: true, image: ThumbnailScene(logPixels: pixels, mirror: false).image(with: nil))

@@ -61,16 +61,19 @@ final class AIFinisher {
             guard let plain = CIImage(data: photo) else { throw AIError.failed }
             let turn = CGImagePropertyOrientation(rawValue: (plain.properties[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 1) ?? .up
 
-            // 1. Lens spots and haze, on the picture as the sensor saw it.
+            // 1. What is it?
+            let insight = PhotoBrain.look(at: plain.oriented(turn), context: context)
+            if isPaused() { throw AIError.paused }
+
+            // 2. Lens spots and haze, on the picture as the sensor saw it.
             var repair = PhotoRepair(fixer: fixer, fix: fix, dehaze: max(fix.dehaze, 0.25))
-            repair.isStrong = true
+            // A dark portrait has soft shadows of its own, so there the measuring is more careful.
+            repair.isStrong = insight.subject != .person
             guard let repaired = fixer.run(plain, repair: repair, isLight: false) else { throw AIError.failed }
             let clean = CIImage(cgImage: repaired).oriented(turn)
             let photoNow = clean.transformed(by: CGAffineTransform(translationX: -clean.extent.minX, y: -clean.extent.minY))
             if isPaused() { throw AIError.paused }
 
-            // 2. What is it?
-            let insight = PhotoBrain.look(at: photoNow, context: context)
             let noise = fixer.noiseLevel(of: plain)
             let exif = plain.properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
             let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.floatValue ?? 0
@@ -321,7 +324,12 @@ final class AIFinisher {
             for g in 0..<n {
                 for r in 0..<n {
                     let start = SIMD3<Float>(Float(r), Float(g), Float(b)) / Float(n - 1)
-                    var c = toned(AIFinisher.brighter(start, stops))
+                    let input = AIFinisher.brighter(start, stops)
+                    var c = toned(input)
+                    // Shadows may get deeper, but they stay open.
+                    let was = (input * AIFinisher.weights).sum(), now = max((c * AIFinisher.weights).sum(), 0.0001)
+                    let open = min(max(1 - was / 0.45, 0), 1), least = was * (insight.faces.isEmpty ? 0.8 : 0.92)
+                    if now < least { c *= 1 + (least / now - 1) * open }
                     let level = max((c * AIFinisher.weights).sum(), 0.001)
                     if gamma < 1 { c *= pow(level, gamma - 1) }
                     // White stays white, the correction is for skin and everything of that brightness.
