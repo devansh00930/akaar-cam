@@ -359,7 +359,11 @@ final class AIFinisher {
                     // Shadows may get deeper, but they stay open.
                     let was = (input * AIFinisher.weights).sum(), now = max((c * AIFinisher.weights).sum(), 0.0001)
                     let open = min(max(1 - was / 0.45, 0), 1), least = was * (insight.faces.isEmpty ? 0.8 : 0.92)
-                    if now < least { c *= 1 + (least / now - 1) * open }
+                    if now < least {
+                        // Towards the old colour, so a dark blue does not start to glow.
+                        let part = open * min((least - now) / least * 3, 1)
+                        c += (input * (least / max(was, 0.0001)) - c) * part
+                    }
                     let level = max((c * AIFinisher.weights).sum(), 0.001)
                     if gamma < 1 { c *= pow(level, gamma - 1) }
                     // White stays white, the correction is for skin and everything of that brightness.
