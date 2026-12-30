@@ -1365,6 +1365,11 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
+    /// No LUT with a taste of its own and no edits.
+    var isNaturalLook: Bool {
+        simple || (!edits.changesColor && (selectedLook == nil || selectedLook?.id == luts.natural?.id))
+    }
+
     private var recipe: Recipe? {
         guard !simple, !usesPhotoLog else { return nil }
         let isPhoto = mode == .photo
@@ -1754,9 +1759,11 @@ final class CameraEngine: NSObject, ObservableObject {
                 : PhotoEffects(sharpen: edits[.sharpness], vignette: edits[.vignette], blur: edits[.blur])
             if usesAI, !isRaw, let ai {
                 // The camera is free again as soon as the photo is stored. The AI saves it to Photos later.
+                // Natural is just a normal photo, there the AI sets light and colour itself.
+                let isPlain = isNaturalLook
                 let fix = repair?.fix ?? LensFix(), lens = self.lens.camera.rawValue, image = shotImage
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let graded = recipe?.table() ?? table
+                    let graded = isPlain ? nil : recipe?.table() ?? table
                     DispatchQueue.main.async {
                         if ai.add(data, fix: fix, lens: lens, table: graded, effects: effects, thumbnail: image) {
                             self.lastShot = Shot(id: "", isVideo: false, image: self.shotImage ?? image)

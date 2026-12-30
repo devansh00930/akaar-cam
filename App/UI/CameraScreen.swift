@@ -203,6 +203,7 @@ struct CameraScreen: View {
         if engine.mode == .photo {
             if engine.usesPhotoRaw { return "RAW" }
             if engine.usesPhotoLog { return "LOG" }
+            if engine.usesAI, engine.isNaturalLook { return "AI" }
             return engine.hasLook ? "LUT" : engine.usesAI ? "AI" : engine.usesEnhance ? "ENHANCE" : ""
         }
         return engine.savesLook ? "LUT" : "LOG"
@@ -237,8 +238,8 @@ struct CameraScreen: View {
                 .frame(maxHeight: .infinity, alignment: .top)
                 if let ai = engine.ai {
                     AIPill(queue: ai)
-                        .padding(.bottom, 12)
-                        .frame(maxHeight: .infinity, alignment: .bottom)
+                        .padding(.top, 52)
+                        .frame(maxHeight: .infinity, alignment: .top)
                         .allowsHitTesting(false)
                 }
                 if engine.isLocked {

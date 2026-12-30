@@ -125,11 +125,16 @@ do {
     fail("did not stop")
 } catch AIError.paused { print("AI TEST pause ok") }
 
-// With a LUT and a large source
+// A large source
+let table = LUTTable.float(size: 2, rgb: (0..<8).flatMap { [Float($0 & 1), Float($0 >> 1 & 1), Float($0 >> 2)] })
+if try finisher.finish(jpeg(person), fix: LensFix(), table: table, effects: PhotoEffects(sharpen: 0.3, vignette: 0.5, blur: 0.5)).data.count < 10_000 { fail("LUT and effects") }
 let large = moved(person.transformed(by: CGAffineTransform(scaleX: 4800 / person.extent.width, y: 4800 / person.extent.width)))
-if CommandLine.arguments.contains("large") {
+do {
     let began = Date()
     let result = try finisher.finish(jpeg(large), fix: LensFix(), table: nil, effects: PhotoEffects())
     print("AI TEST large", large.extent.size, result.summary, Date().timeIntervalSince(began))
+    var use = rusage()
+    getrusage(RUSAGE_SELF, &use)
+    print("AI TEST most memory", use.ru_maxrss / 1_000_000, "MB")
 }
 print("AI TEST done")
