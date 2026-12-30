@@ -6,3 +6,4 @@ Payload/
 *.xcodeproj
 Info.plist
 __pycache__/
+tools/ai/w/
