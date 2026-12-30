@@ -4,6 +4,10 @@ name: Simulator check
 # The simulator has no camera, so this only checks that the app starts and the screens fit.
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Mac to use
+        default: macos-26
   push:
     branches: [simulator-check]
 
@@ -12,7 +16,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
@@ -42,7 +46,7 @@ jobs:
           grep -o "/App/.*warning:.*" build.log | sort -u | head -40 || true
       - name: Run
         run: |
-          ID=$(xcrun simctl list devices available | grep -E "iPhone 16 Pro Max" | head -1 | grep -oE "[0-9A-F-]{36}")
+          ID=$(xcrun simctl list devices available | grep -E "iPhone 1[67] Pro Max" | head -1 | grep -oE "[0-9A-F-]{36}")
           xcrun simctl boot "$ID"; xcrun simctl bootstatus "$ID" -b > /dev/null
           APP=build/Build/Products/Debug-iphonesimulator/AkaarCam.app
           xcrun simctl install "$ID" "$APP"

@@ -13,7 +13,7 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 ## State on 31 Dec 2026
 
 - Version 2.1 (AI Enhance) is finished and built: release `v2.1-build17`. All tests and the simulator check passed. Installed on the phone on 31 Dec 2026 with Sideloadly, not tested by him yet.
-- The repo is public now, so builds are free. The free arm64 Macs of GitHub can be busy for a long time ("job was not acquired by Runner"). Then use the branch `build-intel`: the same build on `macos-15-intel` without the photo test, which needs Apple silicon. Merge `main` into it first.
+- The repo is public now, so builds are free. The Apple silicon Macs of GitHub can be busy for a long time ("job was not acquired by Runner"), so the IPA is built on `macos-15-intel`. The tests need Apple silicon: push to `simulator-check` uses `macos-15`, or start the workflow by hand with the runner `macos-26`.
 
 ### Next steps
 
