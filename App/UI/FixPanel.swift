@@ -3,11 +3,6 @@ import SwiftUI
 /// Repairs what the lens does wrong, before log and LUT.
 struct FixPanel: View {
     @ObservedObject var engine: CameraEngine
-    #if targetEnvironment(simulator)
-    private let isTest = true       // no camera there, so photo mode never opens
-    #else
-    private let isTest = false
-    #endif
 
     var body: some View {
         VStack(spacing: 12) {
@@ -37,24 +32,22 @@ struct FixPanel: View {
             PanelSlider(title: "Dehaze", value: Binding(get: { engine.dehaze }, set: { engine.setDehaze($0 < 0.03 ? 0 : $0) }),
                         range: 0...1, text: "\(Int((engine.dehaze * 100).rounded()))")
 
-            if engine.mode == .photo || isTest {
-                HStack(spacing: 10) {
-                    Toggle("Enhance photos", isOn: Binding(get: { engine.enhance }, set: { engine.setEnhance($0) }))
-                        .labelsHidden()
-                        .tint(.yellow)
-                        .scaleEffect(0.85)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Enhance").fontWeight(.semibold)
-                        Text(engine.simple ? "Off in Simple" : "Finishes each photo by itself")
-                            .font(.caption).foregroundStyle(.white.opacity(0.7))
-                    }
-                    Spacer(minLength: 0)
+            HStack(spacing: 10) {
+                Toggle("Enhance", isOn: Binding(get: { engine.enhance }, set: { engine.setEnhance($0) }))
+                    .labelsHidden()
+                    .tint(.yellow)
+                    .scaleEffect(0.85)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Enhance").fontWeight(.semibold)
+                    Text(engine.enhanceText).font(.caption).foregroundStyle(.white.opacity(0.7))
                 }
-                .font(.footnote)
-                .padding(.horizontal, 16)
-                .disabled(engine.simple)
-                .opacity(engine.simple ? 0.5 : 1)
-            } else if engine.stabilization, !engine.stabilizes {
+                Spacer(minLength: 0)
+            }
+            .font(.footnote)
+            .padding(.horizontal, 16)
+            .disabled(engine.isRecording)
+
+            if engine.mode != .photo, engine.stabilization, !engine.stabilizes {
                 Text("Stabilization is off on this lens while Spot Fix is on.")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.7))

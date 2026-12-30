@@ -8,6 +8,7 @@ let processor = try FrameProcessor()
 let reducer = try NoiseReducer(processor: processor)
 let backdrops = try BackdropMaker(processor: processor)
 let veils = try VeilMaker(processor: processor)
+let guides = try GuideMaker(processor: processor)
 let context = CIContext()
 let map = SpotMap(width: 256, height: 192, gains: [Float](repeating: 1.05, count: 256 * 192 * 3), fieldOfView: 70, spots: [], date: Date())
 let gain = processor.gainTexture(map)
@@ -59,7 +60,7 @@ func spread(_ v: [Float]) -> Float {
 
 let frames = (0..<6).map { camera(UInt64($0 + 3)) }
 var bad = false
-for (name, calm, blur) in [("plain", false, false), ("noise reduction", true, false), ("noise reduction + fix", true, false), ("noise reduction + blur + fix", true, true)] {
+for (name, calm, blur) in [("plain", false, false), ("noise reduction", true, false), ("noise reduction + fix", true, false), ("noise reduction + enhance + fix", true, false), ("noise reduction + blur + enhance + fix", true, true)] {
     reducer.reset(); backdrops.reset()
     let done = DispatchGroup()
     var look = LookState()
@@ -74,6 +75,10 @@ for (name, calm, blur) in [("plain", false, false), ("noise reduction", true, fa
             fix.gain = gain
             fix.uniforms = FixUniforms(scale: SIMD2(1, 0.75), spot: 1, haze: hazePart(0.25))
             fix.veil = veils.veil(for: .video(input, clean), every: 2)
+        }
+        if name.contains("enhance") {
+            fix.enhance(flat: true, iso: 400, isClean: true)
+            fix.guide = guides.guide(for: .video(input, clean), fix: fix, every: 1)
         }
         let backdrop = blur ? backdrops.make(from: input, clean: clean, eightBit: false, amount: 0.6, angle: 90, fix: fix) : nil
         if backdrop != nil { found += 1 }

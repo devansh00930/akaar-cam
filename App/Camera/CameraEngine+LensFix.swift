@@ -53,10 +53,16 @@ extension CameraEngine {
         return count == 0 ? "\(lens.camera.rawValue) is clean" : "\(lens.camera.rawValue): \(count) spot\(count == 1 ? "" : "s") fixed"
     }
 
-    /// Normal photos are finished automatically. Log, ProRAW and Simple stay as they are.
-    var usesEnhance: Bool { mode == .photo && enhance && !simple && !usesPhotoLog && !usesPhotoRaw }
+    /// ProRAW files stay as the camera made them.
+    var usesEnhance: Bool { enhance && !(mode == .photo && usesPhotoRaw) }
 
-    /// Tells the frames what to repair. Call after everything that changes the lens, the zoom or the picture size.
+    var enhanceText: String {
+        if mode == .photo, usesPhotoRaw { return "Not for ProRAW" }
+        let isFlat = mode == .photo ? usesPhotoLog : !savesLook
+        return isFlat ? "Adds detail, log stays flat" : "Better light, detail and colour"
+    }
+
+    /// Tells the frames what to repair and to enhance. Call after everything that changes the lens, the zoom or the picture size.
     func updateFix() {
         var fix = LensFix()
         if let device, lens != .front {
@@ -70,6 +76,9 @@ extension CameraEngine {
                     cut: isRawCut ? 3840.0 / 4032.0 : 1)
             }
             fix.uniforms.haze = hazePart(dehaze)
+        }
+        if usesEnhance, mode != .photo {
+            fix.enhance(flat: !savesLook, iso: device?.iso ?? 100, isClean: noiseReduction)
         }
         if calibration != .off { fix = LensFix() }
         setFix(fix)

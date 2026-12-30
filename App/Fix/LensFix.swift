@@ -7,15 +7,28 @@ struct FixUniforms {
     var scale = SIMD2<Float>(1, 1)
     var spot: Float = 0
     var haze: Float = 0
+    var crisp: Float = 0
+    var noise: Float = 0.003
+    var detail: Float = 1
+    var squeeze: Float = 1
 }
 
 /// What repairs one frame: the spot map of the lens and the haze in the picture.
 struct LensFix {
     var gain: MTLTexture?
     var veil: MTLTexture?
+    var guide: MTLTexture?
     var uniforms = FixUniforms()
 
-    var isActive: Bool { uniforms.spot > 0 || uniforms.haze > 0 }
+    /// Enhance for video. `flat` keeps the light of a log clip as it is and only adds detail.
+    mutating func enhance(flat: Bool, iso: Float, isClean: Bool) {
+        let grain = 0.0011 * (max(iso, 50) / 100).squareRoot() * (isClean ? 1 : 2)
+        uniforms.noise = min(max(grain, 0.0012), 0.016)
+        let calm = min(max(1.15 - uniforms.noise * 45, 0.4), 1)      // noisy pictures get less
+        uniforms.crisp = (flat ? 0.75 : 0.9) * calm
+        uniforms.detail = 1 + (flat ? 0.12 : 0.18) * calm
+        uniforms.squeeze = flat ? 1 : 0.92
+    }
 
     /// How large a picture is on the 4:3 picture the map was made with. Both share the same middle.
     /// `cut` is the part of the camera picture that is used, for RAW frames.
@@ -140,6 +153,89 @@ final class VeilMaker {
         processor.dispatch(third, spread, width: VeilMaker.width, height: VeilMaker.height)
         third.endEncoding()
         commands.addCompletedHandler { _ in withExtendedLifetime(input) {} }
+        processor.commit(commands)
+        latest = out
+        return out
+    }
+}
+
+/// Splits a frame into large areas and small ones, for Enhance. Call on one serial queue.
+final class GuideMaker {
+    static let width = 128
+    static let height = 72
+
+    private struct Uniforms {
+        var step = SIMD2<Float>(0, 0)
+        var keep: Float = 0
+        var last: Float = 0
+    }
+
+    private let processor: FrameProcessor
+    private let start: MTLComputePipelineState
+    private let spread: MTLComputePipelineState
+    private let solve: MTLComputePipelineState
+    private let blank: MTLTexture
+    private var work: [MTLTexture] = []
+    private var ring: [MTLTexture] = []
+    private var next = 0
+    private var frames = 0
+    private var latest: MTLTexture?
+
+    init(processor: FrameProcessor) throws {
+        self.processor = processor
+        start = try processor.computePipeline("guideStart")
+        spread = try processor.computePipeline("veilSpread")
+        solve = try processor.computePipeline("guideSolve")
+        func texture(_ width: Int, _ height: Int) -> MTLTexture? {
+            let descriptor = MTLTextureDescriptor()
+            descriptor.pixelFormat = .rgba16Float
+            descriptor.width = width
+            descriptor.height = height
+            descriptor.usage = [.shaderRead, .shaderWrite]
+            descriptor.storageMode = .private
+            return processor.device.makeTexture(descriptor: descriptor)
+        }
+        work = (0..<4).compactMap { _ in texture(GuideMaker.width, GuideMaker.height) }
+        ring = (0..<4).compactMap { _ in texture(GuideMaker.width, GuideMaker.height) }
+        guard work.count == 4, ring.count == 4, let blank = texture(1, 1) else { throw ProcessorError.noMetal }
+        self.blank = blank
+    }
+
+    func reset() {
+        latest = nil
+        frames = 0
+    }
+
+    func guide(for source: FrameSource, fix: LensFix, every: Int) -> MTLTexture? {
+        frames += 1
+        if let latest, frames % max(every, 1) != 0 { return latest }
+        guard let commands = processor.commandQueue.makeCommandBuffer(), let input = processor.lightInput(source) else { return latest }
+        next = (next + 1) % ring.count
+        let out = ring[next], width = GuideMaker.width, height = GuideMaker.height
+
+        func pass(_ pipeline: MTLComputePipelineState, _ textures: [MTLTexture], _ setUp: (MTLComputeCommandEncoder) -> Void) -> Bool {
+            guard let encoder = commands.makeComputeCommandEncoder() else { return false }
+            encoder.setComputePipelineState(pipeline)
+            for (index, texture) in textures.enumerated() { encoder.setTexture(texture, index: index) }
+            setUp(encoder)
+            processor.dispatch(encoder, pipeline, width: width, height: height)
+            encoder.endEncoding()
+            return true
+        }
+        func blur(_ from: MTLTexture, _ to: MTLTexture, _ step: SIMD2<Float>) -> Bool {
+            var u = Uniforms(step: step)
+            return pass(spread, [from, from, to]) { $0.setBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0) }
+        }
+        let across = SIMD2<Float>(1 / Float(width), 0), down = SIMD2<Float>(0, 1 / Float(height))
+        var kind = input.kind.rawValue, uniforms = fix.uniforms
+        let good = pass(start, [input.first, input.second, work[0], fix.gain ?? blank, fix.veil ?? blank]) {
+            $0.setBytes(&kind, length: 4, index: 0)
+            $0.setBytes(&uniforms, length: MemoryLayout<FixUniforms>.stride, index: 1)
+        } && blur(work[0], work[1], across) && blur(work[1], work[2], down)
+            && pass(solve, [work[2], work[3]]) { _ in }
+            && blur(work[3], work[1], across) && blur(work[1], out, down)
+        guard good else { return latest }
+        commands.addCompletedHandler { _ in withExtendedLifetime((input, fix)) {} }
         processor.commit(commands)
         latest = out
         return out

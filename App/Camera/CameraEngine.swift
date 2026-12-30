@@ -64,7 +64,10 @@ final class CameraEngine: NSObject, ObservableObject {
     /// Normal video and photos: no log, no LUT, no edits, no RAW. Nothing of that is lost.
     @Published private(set) var simple: Bool
     @Published var saveLUTInVideo: Bool {
-        didSet { UserDefaults.standard.set(saveLUTInVideo, forKey: "saveLUTInVideo") }
+        didSet {
+            UserDefaults.standard.set(saveLUTInVideo, forKey: "saveLUTInVideo")
+            updateFix()
+        }
     }
 
     @Published var lockWhenRecording: Bool {
@@ -99,6 +102,9 @@ final class CameraEngine: NSObject, ObservableObject {
     private var photoFixer: PhotoFixer?
     private var veilMaker: VeilMaker?                      // dataQueue
     private var wallMeter: WallMeter?                      // dataQueue
+    private var guideMaker: GuideMaker?                    // dataQueue
+    private var simpleLUT: MTLTexture?                     // main, Natural with a little more colour
+    private var fixedISO: Float = 0                        // main
     private var rotation: AVCaptureDevice.RotationCoordinator?
     private var recorder: VideoRecorder?                   // dataQueue
     private var developer: RawDeveloper?                   // dataQueue
@@ -214,6 +220,7 @@ final class CameraEngine: NSObject, ObservableObject {
             backdropMaker = try? BackdropMaker(processor: processor)
             veilMaker = try? VeilMaker(processor: processor)
             wallMeter = try? WallMeter(processor: processor)
+            guideMaker = try? GuideMaker(processor: processor)
             photoFixer = try? PhotoFixer(processor: processor)
         }
         for lens in Lens.calibrated {
@@ -452,6 +459,7 @@ final class CameraEngine: NSObject, ObservableObject {
     func setEnhance(_ value: Bool) {
         enhance = value
         UserDefaults.standard.set(value, forKey: "enhance")
+        updateLook()
     }
 
     func keepMap(_ map: SpotMap, for lens: Lens) {
@@ -1050,6 +1058,7 @@ final class CameraEngine: NSObject, ObservableObject {
             reducer?.reset()
             backdropMaker?.reset()
             veilMaker?.reset()
+            guideMaker?.reset()
         }
         zoom = 1
         // A new lens starts in auto.
@@ -1340,6 +1349,17 @@ final class CameraEngine: NSObject, ObservableObject {
             // Photos are normal pictures already. Video becomes one with the Natural LUT.
             if let processor, mode != .photo, let natural = luts.natural {
                 state.lut = luts.texture(for: natural, device: processor.device)
+                if enhance {
+                    if simpleLUT == nil, let table = luts.table(for: natural) {
+                        var more = Edits()
+                        more[.vibrance] = 0.25
+                        more[.contrast] = 0.08
+                        if case .float(let size, let rgb) = more.combined(with: table, strength: 1) {
+                            simpleLUT = LUTStore.texture(size: size, rgb: rgb, device: processor.device)
+                        }
+                    }
+                    state.lut = simpleLUT ?? state.lut
+                }
             }
         } else {
             state.sharpen = edits[.sharpness]
@@ -1359,6 +1379,7 @@ final class CameraEngine: NSObject, ObservableObject {
         lock.lock()
         look = state
         lock.unlock()
+        updateFix()
     }
 
     /// Makes the mixed LUT off the main thread. While a slider moves, only the newest values are used.
@@ -1673,7 +1694,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 lock.lock()
                 let fix = self.fix
                 lock.unlock()
-                repair = PhotoRepair(fixer: photoFixer, fix: fix, haze: fix.uniforms.haze, enhance: usesEnhance)
+                repair = PhotoRepair(fixer: photoFixer, fix: fix, haze: fix.uniforms.haze, enhance: usesEnhance, keepsLight: usesPhotoLog)
             }
             if usesPhotoLog {
                 DispatchQueue.global(qos: .userInitiated).async {
@@ -1785,6 +1806,11 @@ final class CameraEngine: NSObject, ObservableObject {
             }
         }
         guard let device else { return }
+        // Enhance needs to know how much grain there is.
+        if enhance, mode != .photo, abs(log2(max(device.iso, 1) / max(fixedISO, 1))) > 0.2 {
+            fixedISO = device.iso
+            updateFix()
+        }
         if exposureMode == .shutter, !(isRecording && lockWhenRecording) {
             // iOS has no shutter priority, so ISO is moved towards the metered level here.
             let offset = device.exposureTargetOffset
@@ -1915,9 +1941,14 @@ extension CameraEngine {
         if behind { lastBehind = Date() }
         let strained = isHotForFrames || Date().timeIntervalSince(lastBehind) < 4
         lock.unlock()
-        guard fix.uniforms.haze > 0 else { return fix }
-        fix.veil = veilMaker?.veil(for: source, every: strained ? 8 : 2)
-        if fix.veil == nil { fix.uniforms.haze = 0 }
+        if fix.uniforms.haze > 0 {
+            fix.veil = veilMaker?.veil(for: source, every: strained ? 8 : 2)
+            if fix.veil == nil { fix.uniforms.haze = 0 }
+        }
+        if fix.uniforms.crisp > 0 {
+            fix.guide = guideMaker?.guide(for: source, fix: fix, every: strained ? 4 : 1)
+            if fix.guide == nil { fix.uniforms.crisp = 0 }
+        }
         return fix
     }
 }

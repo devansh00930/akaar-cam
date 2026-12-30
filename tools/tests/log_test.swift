@@ -11,7 +11,7 @@ var fix = LensFix()
 fix.gain = processor.gainTexture(SpotMap(width: 2, height: 2, gains: [Float](repeating: 1, count: 12), fieldOfView: 70, spots: [], date: Date()))
 fix.uniforms.spot = 1
 let dng = try Data(contentsOf: URL(fileURLWithPath: "build/test/patches.dng"))
-for (name, repair) in [("plain", nil), ("lens fix", PhotoRepair(fixer: fixer, fix: fix))] as [(String, PhotoRepair?)] {
+for (name, repair) in [("plain", nil), ("lens fix", PhotoRepair(fixer: fixer, fix: fix)), ("enhance", PhotoRepair(fixer: fixer, enhance: true, keepsLight: true))] as [(String, PhotoRepair?)] {
 guard let result = LogPhoto.make(from: dng, repair: repair), let source = CGImageSourceCreateWithData(result as CFData, nil),
       let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
       let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] else { print("error: no log photo"); exit(1) }

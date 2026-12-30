@@ -22,7 +22,7 @@ struct PhotoUniforms {
     var width: UInt32 = 0
     var rows: UInt32 = 0
     var skip: UInt32 = 0
-    var unused: UInt32 = 0
+    var reach: UInt32 = 1
 }
 
 /// What to do to a photo before a LUT touches it.
@@ -31,6 +31,8 @@ struct PhotoRepair {
     var fix = LensFix()
     var haze: Float = 0
     var enhance = false
+    /// A log photo keeps its flat light, Enhance only adds detail.
+    var keepsLight = false
 
     var isActive: Bool { fix.uniforms.spot > 0 || haze > 0 || enhance }
 }
@@ -41,7 +43,7 @@ final class PhotoFixer {
     private let pipeline: MTLComputePipelineState
     private let blank: MTLTexture
     private let context = CIContext(options: [.cacheIntermediates: false])
-    private static let margin = 4
+    private static let margin = 18      // 2 x the widest ring of finishPhoto
     private static let strip = 512
 
     init(processor: FrameProcessor) throws {
@@ -68,7 +70,8 @@ final class PhotoFixer {
         u.spot = repair.fix.gain == nil ? 0 : repair.fix.uniforms.spot
         u.haze = repair.haze
         u.isLight = isLight ? 1 : 0
-        u.enhance = repair.enhance && !isLight ? 1 : 0
+        u.enhance = repair.enhance ? 1 : 0
+        u.reach = max(width, height) > 6000 ? 2 : 1
 
         // Everything that needs the whole picture is decided on a small copy.
         var veil = blank, guide = blank
@@ -94,7 +97,15 @@ final class PhotoFixer {
                 u.sharpen = plan.sharpen
                 u.black = plan.black
                 u.vibrance = plan.vibrance
-                u.noise = noise(of: image, extent: extent, space: input)
+                if isLight || repair.keepsLight {
+                    u.lift = 0
+                    u.squeeze = 1
+                    u.black = 0
+                    u.vibrance = 0
+                }
+                // ProRAW comes without any sharpening. iOS has already sharpened the others.
+                if isLight { u.sharpen = 1.2 }
+                u.noise = noise(of: image, extent: extent, space: input, isLight: isLight)
                 // Noisy photos get less of both.
                 let calm = min(max(1.25 - u.noise * 5, 0.35), 1)
                 u.sharpen *= calm
@@ -174,14 +185,15 @@ final class PhotoFixer {
     }
 
     /// Usual difference of neighbouring pixels, in stops, from nine small squares. The calmest ones count.
-    private func noise(of image: CIImage, extent: CGRect, space: CGColorSpace) -> Float {
+    private func noise(of image: CIImage, extent: CGRect, space: CGColorSpace, isLight: Bool) -> Float {
         let side = 64
         var found: [Float] = []
         for j in 0..<3 {
             for i in 0..<3 {
                 let x = (extent.minX + extent.width * (0.2 + 0.3 * CGFloat(i))).rounded(), y = (extent.minY + extent.height * (0.2 + 0.3 * CGFloat(j))).rounded()
-                let values = pixels(image, CGRect(x: x, y: y, width: CGFloat(side), height: CGFloat(side)), space).map { v in
-                    log2(max(PhotoPlan.light(min(max(0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z, 0), 1)), 0.0004))
+                let values = pixels(image, CGRect(x: x, y: y, width: CGFloat(side), height: CGFloat(side)), space).map { v -> Float in
+                    let level: Float = max(0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z, 0)
+                    return log2(max(isLight ? level : PhotoPlan.light(min(level, 1)), 0.0004))
                 }
                 var off: [Float] = []
                 for y in 1..<(side - 1) {

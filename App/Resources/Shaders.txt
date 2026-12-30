@@ -94,6 +94,10 @@ struct FixUniforms {
     float2 scale;    // size of this picture on the 4:3 sensor picture of the spot map
     float spot;      // 1 = use the spot map
     float haze;      // part of the light that is haze, 0 = off
+    float crisp;     // Enhance: strength of fine detail, 0 = Enhance is off
+    float noise;     // smaller differences are noise, in camera values
+    float detail;    // contrast of small areas
+    float squeeze;   // contrast of large areas, 1 = flat log keeps its light
 };
 
 static float3 fixLight(float3 light, float2 uv, texture2d<float, access::sample> gain,
@@ -144,6 +148,58 @@ static float3 fixLog(float3 logRGB, float2 uv, texture2d<float, access::sample> 
                      texture2d<float, access::sample> veil, constant FixUniforms &f) {
     if (f.spot <= 0.0f && f.haze <= 0.0f) { return logRGB; }
     return logOf(fixLight(sceneOf(logRGB), uv, gain, veil, f));
+}
+
+// 0...1: how much a colour looks like skin. Works on log, where the same step is always the same factor.
+static float skinPart(float3 logRGB) {
+    if (logRGB.x <= logRGB.y || logRGB.y <= logRGB.z) { return 0.0f; }
+    float green = exp2((logRGB.y - logRGB.x) / 0.08550479f), blue = exp2((logRGB.z - logRGB.x) / 0.08550479f);
+    float hue = (green - blue) / max(1.0f - blue, 0.0001f), rich = 1.0f - blue;
+    return smoothstep(0.08f, 0.22f, hue) * (1.0f - smoothstep(0.66f, 0.84f, hue))
+         * smoothstep(0.16f, 0.3f, rich) * (1.0f - smoothstep(0.75f, 0.9f, rich));
+}
+
+// Fine detail around a point in three sizes, without what looks like noise. In camera values.
+static float crispness(texture2d<float, access::sample> tex, float2 uv, float here, float reach, float noise) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 d = reach / float2(float(tex.get_width()), float(tex.get_height()));
+    float ring[3];
+    float sizes[3] = { 1.2f, 3.0f, 7.0f };
+    for (int k = 0; k < 3; k++) {
+        float2 a = d * sizes[k];
+        float2 b = k == 1 ? a : a * 0.7071f;                // the middle ring is a cross, the others are corners
+        ring[k] = k == 1
+            ? 0.25f * (tex.sample(s, uv + float2(b.x, 0.0f)).r + tex.sample(s, uv - float2(b.x, 0.0f)).r
+                     + tex.sample(s, uv + float2(0.0f, b.y)).r + tex.sample(s, uv - float2(0.0f, b.y)).r)
+            : 0.25f * (tex.sample(s, uv + b).r + tex.sample(s, uv - b).r
+                     + tex.sample(s, uv + float2(b.x, -b.y)).r + tex.sample(s, uv + float2(-b.x, b.y)).r);
+    }
+    float fine = here - ring[0], wide = ring[0] - ring[1], broad = ring[1] - ring[2];
+    fine *= smoothstep(noise, 3.0f * noise, abs(fine));
+    wide *= smoothstep(0.6f * noise, 2.0f * noise, abs(wide));
+    broad *= smoothstep(0.4f * noise, 1.4f * noise, abs(broad));
+    return fine + 0.9f * wide + 0.6f * broad;
+}
+
+// Adds the detail to the log picture. `slope` turns camera values into log values.
+static float3 addCrisp(float3 logRGB, float amount, float slope, constant FixUniforms &f) {
+    float more = clamp(amount * f.crisp * slope, -0.045f, 0.035f) * (1.0f - 0.7f * skinPart(logRGB));
+    return logRGB + more * smoothstep(0.17f, 0.30f, logRGB.y);
+}
+
+// HLG and normal video: about square root in the dark, logarithmic above
+static float slopeAt(float ySample) { return 0.2467f / clamp(ySample, 0.12f, 0.5f); }
+
+// Large areas come closer together, small ones get more contrast. The guide knows which is which.
+static float3 addDepth(float3 logRGB, float2 uv, texture2d<float, access::sample> guide, constant FixUniforms &f) {
+    if (f.crisp <= 0.0f) { return logRGB; }
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float level = dot(logRGB, float3(0.2126f, 0.7152f, 0.0722f));
+    float2 ab = guide.sample(s, uv).rg;
+    float base = ab.x * level + ab.y;
+    float detail = 1.0f + (f.detail - 1.0f) * (1.0f - 0.7f * skinPart(logRGB));
+    float more = (base - 0.488f) * (f.squeeze - 1.0f) + (level - base) * (detail - 1.0f);
+    return logRGB + more * smoothstep(0.17f, 0.30f, level);
 }
 
 static float3 addEffects(float3 logRGB, float2 uv, texture2d<float, access::sample> backdrop,
@@ -647,6 +703,40 @@ kernel void veilSpread(texture2d<float, access::sample> in  [[texture(0)]],
     out.write(float4(sum, 1.0f), gid);
 }
 
+// Enhance for video, an edge-keeping blur: brightness and its square, both blurred, give the guide (a, b).
+kernel void guideStart(texture2d<float, access::sample> yIn  [[texture(0)]],
+                       texture2d<float, access::sample> cIn  [[texture(1)]],
+                       texture2d<float, access::write>  out  [[texture(2)]],
+                       texture2d<float, access::sample> gain [[texture(3)]],
+                       texture2d<float, access::sample> veil [[texture(4)]],
+                       constant uint &kind                   [[buffer(0)]],
+                       constant FixUniforms &f               [[buffer(1)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    float2 size = float2(float(out.get_width()), float(out.get_height()));
+    if (gid.x >= out.get_width() || gid.y >= out.get_height()) { return; }
+    float2 sum = float2(0.0f);
+    for (int j = 0; j < 6; j++) {
+        for (int i = 0; i < 6; i++) {
+            float2 uv = (float2(float(gid.x), float(gid.y)) + (float2(float(i), float(j)) + 0.5f) / 6.0f) / size;
+            float3 light = fixLight(lightAt(yIn, cIn, uv, kind), uv, gain, veil, f);
+            float3 flat = kind == 1 || kind == 2 ? lightToLog(light) : logOf(light);
+            float level = dot(flat, float3(0.2126f, 0.7152f, 0.0722f));
+            sum += float2(level, level * level);
+        }
+    }
+    out.write(float4(sum / 36.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void guideSolve(texture2d<float, access::read>  in  [[texture(0)]],
+                       texture2d<float, access::write> out [[texture(1)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= out.get_width() || gid.y >= out.get_height()) { return; }
+    float2 v = in.read(gid).rg;
+    float change = max(v.y - v.x * v.x, 0.0f);
+    float a = change / (change + 0.0022f);
+    out.write(float4(a, v.x * (1.0f - a), 0.0f, 1.0f), gid);
+}
+
 // Adds one frame of a plain wall to a grid of sums. w counts blown pixels.
 kernel void sumFrame(texture2d<float, access::sample> yIn [[texture(0)]],
                      texture2d<float, access::sample> cIn [[texture(1)]],
@@ -689,7 +779,7 @@ struct PhotoUniforms {
     uint width;
     uint rows;         // rows in the input
     uint skip;         // rows above the part that are only there for sharpening
-    uint unused;
+    uint reach;        // 1 for 12 MP, 2 for 48 MP
 };
 
 static float stopsOf(float3 light) {
@@ -721,24 +811,25 @@ kernel void finishPhoto(device const float4 *in              [[buffer(0)]],
         light = seen * seen / (seen + veil.sample(s, uv).rgb * f.haze + 0.00001f) / (1.0f - f.haze);
     }
     float3 result;
-    if (u.isLight > 0.5f) {
-        result = logOf(light);
-    } else {
+    {
         if (u.enhance > 0.5f) {
             float here = stopsOf(before);
-            float close = 0.0f, far = 0.0f;
+            float ring[3] = { 0.0f, 0.0f, 0.0f };
+            int sizes[3] = { int(u.reach), int(u.reach) * 3, int(u.reach) * 9 };
             for (int k = 0; k < 8; k++) {
                 int dx = k == 0 || k == 4 ? 0 : (k < 4 ? 1 : -1);
                 int dy = k == 2 || k == 6 ? 0 : (k < 2 || k > 6 ? -1 : 1);
-                float4 a = in[uint(clamp(y + dy, 0, lastY)) * u.width + uint(clamp(x + dx, 0, lastX))];
-                float4 b = in[uint(clamp(y + dy * 3, 0, lastY)) * u.width + uint(clamp(x + dx * 3, 0, lastX))];
-                close += stopsOf(normalToLight(clamp(float3(a.x, a.y, a.z), 0.0f, 1.0f)));
-                far += stopsOf(normalToLight(clamp(float3(b.x, b.y, b.z), 0.0f, 1.0f)));
+                for (int i = 0; i < 3; i++) {
+                    float4 a = in[uint(clamp(y + dy * sizes[i], 0, lastY)) * u.width + uint(clamp(x + dx * sizes[i], 0, lastX))];
+                    float3 c = float3(a.x, a.y, a.z);
+                    ring[i] += stopsOf(u.isLight > 0.5f ? max(c, 0.0f) : normalToLight(clamp(c, 0.0f, 1.0f))) / 8.0f;
+                }
             }
-            float fine = here - close / 8.0f, wide = close / 8.0f - far / 8.0f;
+            float fine = here - ring[0], wide = ring[0] - ring[1], broad = ring[1] - ring[2];
             fine *= smoothstep(u.noise, 3.0f * u.noise, abs(fine));
             wide *= smoothstep(u.noise * 0.6f, 2.0f * u.noise, abs(wide));
-            float edge = clamp((fine + 0.6f * wide) * u.sharpen, -0.45f, 0.35f);
+            broad *= smoothstep(u.noise * 0.3f, u.noise, abs(broad));
+            float edge = clamp((fine + 0.7f * wide + 0.5f * broad) * u.sharpen, -0.5f, 0.42f);
 
             float now = stopsOf(light);
             float2 ab = guide.sample(s, uv).rg;
@@ -756,8 +847,8 @@ kernel void finishPhoto(device const float4 *in              [[buffer(0)]],
             float deep = smoothstep(-9.0f, -5.0f, now);        // the darkest areas are mostly noise
             light *= exp2(mix(u.lift * 0.5f, target - now + edge, deep));
         }
-        result = lightToNormal(light);
-        if (u.enhance > 0.5f) {
+        result = u.isLight > 0.5f ? logOf(light) : lightToNormal(light);
+        if (u.enhance > 0.5f && u.isLight < 0.5f) {
             result = max(result - u.black, 0.0f) / (1.0f - u.black);
             float level = dot(result, float3(0.2126f, 0.7152f, 0.0722f));
             float high = max(result.x, max(result.y, result.z)), low = min(result.x, min(result.y, result.z));
@@ -796,6 +887,7 @@ kernel void recordFrame(texture2d<float, access::sample> yIn   [[texture(0)]],
                         texture2d<float, access::sample> mask  [[texture(6)]],
                         texture2d<float, access::sample> gain [[texture(7)]],
                         texture2d<float, access::sample> veil [[texture(8)]],
+                        texture2d<float, access::sample> guide [[texture(9)]],
                         constant FixUniforms &f [[buffer(1)]],
                         constant FrameUniforms &u              [[buffer(0)]],
                         uint2 gid [[thread_position_in_grid]]) {
@@ -807,7 +899,10 @@ kernel void recordFrame(texture2d<float, access::sample> yIn   [[texture(0)]],
         for (uint i = 0; i < 2; i++) {
             uint2 p = uint2(gid.x * 2 + i, gid.y * 2 + j);
             float2 uv = (float2(float(p.x), float(p.y)) + 0.5f) / size;
-            float3 rgb = applyLook(addEffects(logOf(fixLight(cameraToScene(sharpLuma(yIn, uv, 1.0f, u), cIn.sample(s, uv).rg), uv, gain, veil, f)), uv, backdrop, mask, u), lut, u);
+            float y = sharpLuma(yIn, uv, 1.0f, u);
+            float3 flat = logOf(fixLight(cameraToScene(y, cIn.sample(s, uv).rg), uv, gain, veil, f));
+            if (f.crisp > 0.0f) { flat = addCrisp(flat, crispness(yIn, uv, yIn.sample(s, uv).r, max(size.x / 3840.0f, 0.6f), f.noise), slopeAt(y), f); }
+            float3 rgb = applyLook(addDepth(addEffects(flat, uv, backdrop, mask, u), uv, guide, f), lut, u);
             yOut.write(lumaCode(rgb), p);
             sum += rgb;
         }
@@ -824,6 +919,7 @@ kernel void recordNormal(texture2d<float, access::sample> yIn   [[texture(0)]],
                          texture2d<float, access::sample> mask  [[texture(6)]],
                          texture2d<float, access::sample> gain [[texture(7)]],
                          texture2d<float, access::sample> veil [[texture(8)]],
+                         texture2d<float, access::sample> guide [[texture(9)]],
                          constant FixUniforms &f [[buffer(1)]],
                          constant FrameUniforms &u              [[buffer(0)]],
                          uint2 gid [[thread_position_in_grid]]) {
@@ -835,7 +931,10 @@ kernel void recordNormal(texture2d<float, access::sample> yIn   [[texture(0)]],
         for (uint i = 0; i < 2; i++) {
             uint2 p = uint2(gid.x * 2 + i, gid.y * 2 + j);
             float2 uv = (float2(float(p.x), float(p.y)) + 0.5f) / size;
-            float3 rgb = applyLook(addEffects(lightToLog(fixLight(normalToLight(normalRGB(sharpLuma(yIn, uv, 1.0f, u), cIn.sample(s, uv).rg, u)), uv, gain, veil, f)), uv, backdrop, mask, u), lut, u);
+            float y = sharpLuma(yIn, uv, 1.0f, u);
+            float3 flat = lightToLog(fixLight(normalToLight(normalRGB(y, cIn.sample(s, uv).rg, u)), uv, gain, veil, f));
+            if (f.crisp > 0.0f) { flat = addCrisp(flat, crispness(yIn, uv, yIn.sample(s, uv).r, max(size.x / 3840.0f, 0.6f), f.noise), slopeAt(y), f); }
+            float3 rgb = applyLook(addDepth(addEffects(flat, uv, backdrop, mask, u), uv, guide, f), lut, u);
             yOut.write(lumaCode(rgb), p);
             sum += rgb;
         }
@@ -851,6 +950,7 @@ kernel void recordLog(texture2d<float, access::sample> in    [[texture(0)]],
                       texture2d<float, access::sample> mask  [[texture(6)]],
                       texture2d<float, access::sample> gain [[texture(7)]],
                       texture2d<float, access::sample> veil [[texture(8)]],
+                      texture2d<float, access::sample> guide [[texture(9)]],
                       constant FixUniforms &f [[buffer(1)]],
                       constant FrameUniforms &u              [[buffer(0)]],
                       uint2 gid [[thread_position_in_grid]]) {
@@ -862,7 +962,9 @@ kernel void recordLog(texture2d<float, access::sample> in    [[texture(0)]],
         for (uint i = 0; i < 2; i++) {
             uint2 p = uint2(gid.x * 2 + i, gid.y * 2 + j);
             float2 uv = (float2(float(p.x), float(p.y)) + 0.5f) / size;
-            float3 rgb = applyLook(addEffects(fixLog(sharpLog(in, uv, 1.0f, u), uv, gain, veil, f), uv, backdrop, mask, u), lut, u);
+            float3 flat = fixLog(sharpLog(in, uv, 1.0f, u), uv, gain, veil, f);
+            if (f.crisp > 0.0f) { flat = addCrisp(flat, crispness(in, uv, in.sample(s, uv).r, max(size.x / 3840.0f, 0.6f), f.noise * 0.5f), 1.0f, f); }
+            float3 rgb = applyLook(addDepth(addEffects(flat, uv, backdrop, mask, u), uv, guide, f), lut, u);
             yOut.write(lumaCode(rgb), p);
             sum += rgb;
         }
@@ -905,11 +1007,15 @@ fragment float4 previewFragment(PreviewVertex in [[stage_in]],
                                 texture2d<float, access::sample> mask [[texture(4)]],
                                 texture2d<float, access::sample> gain [[texture(5)]],
                                 texture2d<float, access::sample> veil [[texture(6)]],
+                                texture2d<float, access::sample> guide [[texture(7)]],
                                 constant FixUniforms &f [[buffer(1)]],
                                 constant FrameUniforms &u            [[buffer(0)]]) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 uv = sensorUV(in.uv, u);
-    return float4(finishPreview(addEffects(logOf(fixLight(cameraToScene(sharpLuma(yIn, uv, 2.5f, u), cIn.sample(s, uv).rg), uv, gain, veil, f)), uv, backdrop, mask, u), in.position, lut, u), 1.0f);
+    float y = sharpLuma(yIn, uv, 2.5f, u);
+    float3 flat = logOf(fixLight(cameraToScene(y, cIn.sample(s, uv).rg), uv, gain, veil, f));
+    if (f.crisp > 0.0f) { flat = addCrisp(flat, crispness(yIn, uv, yIn.sample(s, uv).r, float(yIn.get_width()) / 1920.0f, f.noise), slopeAt(y), f); }
+    return float4(finishPreview(addDepth(addEffects(flat, uv, backdrop, mask, u), uv, guide, f), in.position, lut, u), 1.0f);
 }
 
 fragment float4 previewLogFragment(PreviewVertex in [[stage_in]],
@@ -919,10 +1025,14 @@ fragment float4 previewLogFragment(PreviewVertex in [[stage_in]],
                                    texture2d<float, access::sample> mask [[texture(4)]],
                                    texture2d<float, access::sample> gain [[texture(5)]],
                                    texture2d<float, access::sample> veil [[texture(6)]],
+                                   texture2d<float, access::sample> guide [[texture(7)]],
                                    constant FixUniforms &f [[buffer(1)]],
                                    constant FrameUniforms &u              [[buffer(0)]]) {
     float2 uv = sensorUV(in.uv, u);
-    return float4(finishPreview(addEffects(fixLog(sharpLog(frame, uv, 2.5f, u), uv, gain, veil, f), uv, backdrop, mask, u), in.position, lut, u), 1.0f);
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float3 flat = fixLog(sharpLog(frame, uv, 2.5f, u), uv, gain, veil, f);
+    if (f.crisp > 0.0f) { flat = addCrisp(flat, crispness(frame, uv, frame.sample(s, uv).r, float(frame.get_width()) / 1920.0f, f.noise * 0.5f), 1.0f, f); }
+    return float4(finishPreview(addDepth(addEffects(flat, uv, backdrop, mask, u), uv, guide, f), in.position, lut, u), 1.0f);
 }
 
 // Without a LUT this shows the normal picture, because photos are not saved in log.
@@ -934,6 +1044,7 @@ fragment float4 previewNormalFragment(PreviewVertex in [[stage_in]],
                                       texture2d<float, access::sample> mask [[texture(4)]],
                                       texture2d<float, access::sample> gain [[texture(5)]],
                                       texture2d<float, access::sample> veil [[texture(6)]],
+                                      texture2d<float, access::sample> guide [[texture(7)]],
                                       constant FixUniforms &f [[buffer(1)]],
                                       constant FrameUniforms &u            [[buffer(0)]]) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -941,7 +1052,9 @@ fragment float4 previewNormalFragment(PreviewVertex in [[stage_in]],
     float3 normal = normalRGB(sharpLuma(yIn, uv, 2.5f, u), cIn.sample(s, uv).rg, u);
     float3 light = fixLight(normalToLight(normal), uv, gain, veil, f);
     if (f.spot > 0.0f || f.haze > 0.0f) { normal = clamp(lightToNormal(light), 0.0f, 1.0f); }
-    float3 rgb = finishPreview(addEffects(lightToLog(light), uv, backdrop, mask, u), in.position, lut, u);
+    float3 flat = lightToLog(light);
+    if (f.crisp > 0.0f) { flat = addCrisp(flat, crispness(yIn, uv, yIn.sample(s, uv).r, float(yIn.get_width()) / 1920.0f, f.noise), slopeAt(yIn.sample(s, uv).r), f); }
+    float3 rgb = finishPreview(addDepth(addEffects(flat, uv, backdrop, mask, u), uv, guide, f), in.position, lut, u);
     bool plain = u.useLUT < 0.5f && u.plain > 0.5f;
     return float4(plain ? normal : rgb, 1.0f);
 }

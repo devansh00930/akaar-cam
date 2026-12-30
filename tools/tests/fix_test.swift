@@ -190,6 +190,90 @@ for (index, file) in files.enumerated() {
                                         options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.8])?
         .write(to: URL(fileURLWithPath: "build/test/person_fix_\(index).jpg"))
 }
+// ---------- 5. Enhance on video: Simple (with the Natural LUT) and flat log ----------
+let guides = try GuideMaker(processor: processor)
+let json = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "App/Resources/looks.json"))) as! [String: Any]
+let bin = try Data(contentsOf: URL(fileURLWithPath: "App/Resources/looks.bin"))
+let natural = LUTTable.packed(size: 33, data: bin, offset: ((json["looks"] as! [[String: Any]]).first { $0["id"] as? String == "clean.natural" }!)["offset"] as! Int)
+func cube(_ edits: Edits) -> MTLTexture {
+    guard case .float(let n, let rgb) = edits.combined(with: natural, strength: 1) else { fatalError() }
+    let d = MTLTextureDescriptor()
+    d.textureType = .type3D; d.pixelFormat = .rgba16Float; d.width = n; d.height = n; d.depth = n; d.usage = .shaderRead
+    let t = processor.device.makeTexture(descriptor: d)!
+    var v: [Float16] = []
+    for c in rgb { v += [Float16(c.x), Float16(c.y), Float16(c.z), 1] }
+    t.replace(region: MTLRegionMake3D(0, 0, 0, n, n, n), mipmapLevel: 0, slice: 0, withBytes: v, bytesPerRow: n * 8, bytesPerImage: n * n * 8)
+    return t
+}
+var more = Edits(); more[.vibrance] = 0.25; more[.contrast] = 0.08
+let plainCube = cube(Edits()), richCube = cube(more)
+func video(_ image: CIImage) -> CVPixelBuffer {
+    var made: CVPixelBuffer?
+    CVPixelBufferCreate(nil, 3840, 2160, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                        [kCVPixelBufferIOSurfacePropertiesKey: [String: Any](), kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &made)
+    let k = max(3840 / image.extent.width, 2160 / image.extent.height)
+    let big = image.transformed(by: CGAffineTransform(scaleX: k, y: k))
+    let e = big.extent
+    // Half the light, so white stays below the HDR part of the camera picture
+    CIContext().render(big.applyingFilter("CIExposureAdjust", parameters: ["inputEV": -0.6])
+        .transformed(by: CGAffineTransform(translationX: -e.midX + 1920, y: -e.midY + 1080)), to: made!,
+        bounds: CGRect(x: 0, y: 0, width: 3840, height: 2160), colorSpace: CGColorSpace(name: CGColorSpace.itur_2100_HLG))
+    return made!
+}
+func recorded(_ input: CVPixelBuffer, enhance: Bool, flat: Bool, iso: Float = 100) -> CVPixelBuffer {
+    var made: CVPixelBuffer?
+    CVPixelBufferCreate(nil, 3840, 2160, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                        [kCVPixelBufferIOSurfacePropertiesKey: [String: Any](), kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &made)
+    for (key, v) in [(kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2), (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2),
+                     (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2)] { CVBufferSetAttachment(made!, key, v, .shouldPropagate) }
+    var fix = LensFix(), look = LookState()
+    if enhance {
+        fix.enhance(flat: flat, iso: iso, isClean: true)
+        guides.reset()
+        fix.guide = guides.guide(for: .video(input, nil), fix: fix, every: 1)
+    }
+    if !flat { look.lut = enhance ? richCube : plainCube }
+    let done = DispatchSemaphore(value: 0)
+    processor.record(input: .video(input, nil), backdrop: nil, fix: fix, output: made!, look: look) { _ in done.signal() }
+    done.wait()
+    return made!
+}
+func level(_ b: CVPixelBuffer, _ x0: Int, _ y0: Int, _ side: Int) -> (mean: Float, fine: Float) {
+    CVPixelBufferLockBaseAddress(b, .readOnly); defer { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
+    let base = CVPixelBufferGetBaseAddressOfPlane(b, 0)!, row = CVPixelBufferGetBytesPerRowOfPlane(b, 0)
+    var sum: Float = 0, change: Float = 0
+    for y in y0..<y0 + side { let line = (base + y * row).assumingMemoryBound(to: UInt16.self)
+        for x in x0..<x0 + side { sum += Float(line[x] >> 6); change += abs(Float(line[x] >> 6) - Float(line[x + 3] >> 6)) } }
+    return (sum / Float(side * side), change / Float(side * side))
+}
+for (index, file) in files.enumerated() {
+    guard let image = CIImage(contentsOf: file, options: [.applyOrientationProperty: true]) else { continue }
+    let input = video(image)
+    var pictures: [CIImage] = []
+    for flat in [false, true] {
+        let a = recorded(input, enhance: false, flat: flat), b = recorded(input, enhance: true, flat: flat)
+        let before = level(a, 1200, 500, 1000), after = level(b, 1200, 500, 1000)
+        print("video", file.lastPathComponent, flat ? "log" : "simple", String(format: "| level %.0f -> %.0f | detail %.2f -> %.2f", before.mean, after.mean, before.fine, after.fine))
+        if flat { check(abs(before.mean - after.mean) < 6, "log keeps its light") }
+        check(after.fine > before.fine, "video has more detail")
+        for (k, x) in [a, b].enumerated() {
+            pictures.append(CIImage(cvPixelBuffer: x).transformed(by: CGAffineTransform(scaleX: 0.18, y: 0.18))
+                .transformed(by: CGAffineTransform(translationX: CGFloat(k) * 696, y: flat ? 0 : 394)))
+        }
+    }
+    let sheet = pictures.dropFirst().reduce(pictures[0]) { $1.composited(over: $0) }
+    try? CIContext().jpegRepresentation(of: sheet.cropped(to: CGRect(x: 0, y: 0, width: 1388, height: 783)), colorSpace: srgb,
+                                        options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.8])?
+        .write(to: URL(fileURLWithPath: "build/test/person_video_\(index).jpg"))
+}
+// Grain of a plain wall must not be sharpened
+do {
+    let grain = wall(5, shift: 0, width: 3840, height: 2160), a = level(recorded(grain, enhance: false, flat: true, iso: 1600), 1500, 900, 300)
+    let b = level(recorded(grain, enhance: true, flat: true, iso: 1600), 1500, 900, 300)
+    print(String(format: "grain %.2f -> %.2f, level %.1f -> %.1f", a.fine, b.fine, a.mean, b.mean))
+    check(b.fine < a.fine * 1.15 && abs(a.mean - b.mean) < 1.5, "grain stays the same")
+}
+
 // 48 MP must work too
 do {
     let big = CIImage(contentsOf: files[0])!

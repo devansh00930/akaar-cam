@@ -84,9 +84,9 @@ final class FrameProcessor {
         return waiting
     }
 
-    /// The GPU is about three frames behind (a frame is up to four jobs, plus the preview): extras like
+    /// The GPU is about three frames behind (a frame is up to five jobs, plus the preview): extras like
     /// noise reduction are skipped until it has caught up.
-    var isBehind: Bool { unfinished > 12 }
+    var isBehind: Bool { unfinished > 15 }
 
     func commit(_ commands: MTLCommandBuffer) {
         countLock.lock()
@@ -279,6 +279,7 @@ final class FrameProcessor {
         encoder.setTexture(backdrop?.mask ?? blankPicture, index: 6)
         encoder.setTexture(fix.gain ?? blankPicture, index: 7)
         encoder.setTexture(fix.veil ?? blankPicture, index: 8)
+        encoder.setTexture(fix.guide ?? blankPicture, index: 9)
         encoder.setBytes(&u, length: MemoryLayout<FrameUniforms>.stride, index: 0)
         var f = fix.uniforms
         encoder.setBytes(&f, length: MemoryLayout<FixUniforms>.stride, index: 1)
@@ -392,6 +393,7 @@ final class FrameProcessor {
         encoder.setFragmentTexture(backdrop?.mask ?? blankPicture, index: 4)
         encoder.setFragmentTexture(fix.gain ?? blankPicture, index: 5)
         encoder.setFragmentTexture(fix.veil ?? blankPicture, index: 6)
+        encoder.setFragmentTexture(fix.guide ?? blankPicture, index: 7)
         encoder.setFragmentBytes(&u, length: MemoryLayout<FrameUniforms>.stride, index: 0)
         var f = fix.uniforms
         encoder.setFragmentBytes(&f, length: MemoryLayout<FixUniforms>.stride, index: 1)
