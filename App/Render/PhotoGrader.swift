@@ -57,7 +57,8 @@ enum PhotoGrader {
     }
 
     /// Edits, LUT and writing for an upright picture. `original` gives the HDR layer.
-    static func finish(_ image: CIImage, original: Data, properties: [String: Any], table: LUTTable?, strength: Float,
+    /// `finished` are the same pixels in Display P3. They are used directly when there is nothing left to do.
+    static func finish(_ image: CIImage, finished: CGImage? = nil, original: Data, properties: [String: Any], table: LUTTable?, strength: Float,
                        effects: PhotoEffects, quality: Double = 0.95) -> Data? {
         guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         var output = image
@@ -80,11 +81,22 @@ enum PhotoGrader {
         }
         // LUTs are made for sRGB. Without one the photo keeps the wider colours of the iPhone.
         let target = table == nil ? CGColorSpace(name: CGColorSpace.displayP3) ?? space : space
-        guard let picture = render(output, extent: image.extent.integral, space: target) else { return nil }
+        let isDone = finished != nil && table == nil && effects.isEmpty
+        guard let picture = isDone ? finished : render(output, extent: image.extent.integral, space: target) else { return nil }
+        context.clearCaches()
         // The HDR layer makes bright parts glow on the iPhone screen. It only fits a photo that still looks the same.
-        if table == nil, effects.blur == 0, let glow = HDRLayer(original),
-           let result = write(picture, properties: cleaned(properties, notes: glow.notes, quality: quality), glow: glow), glow.isGood(in: result) {
-            return result
+        if table == nil, effects.blur == 0, let glow = HDRLayer(original) {
+            let details = cleaned(properties, notes: glow.notes, quality: quality)
+            // The check opens the photo in HDR. For a very large one a small copy with the same layer is enough.
+            var small: Data?
+            if picture.width * picture.height > 16_000_000 {
+                let k = 1500 / CGFloat(picture.width)
+                let copy = CIImage(cgImage: picture).transformed(by: CGAffineTransform(scaleX: k, y: k))
+                small = render(copy, extent: CGRect(x: 0, y: 0, width: 1500, height: (CGFloat(picture.height) * k).rounded(.down)), space: target)
+                    .flatMap { write($0, properties: details, glow: glow) }
+                if small == nil || !glow.isGood(in: small!) { return write(picture, properties: cleaned(properties, quality: quality)) }
+            }
+            if let result = write(picture, properties: details, glow: glow), small != nil || glow.isGood(in: result) { return result }
         }
         return write(picture, properties: cleaned(properties, quality: quality))
     }

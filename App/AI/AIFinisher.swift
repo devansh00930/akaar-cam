@@ -84,41 +84,25 @@ final class AIFinisher {
             let isNoisy = noise > 0.045 || iso >= 640
             if isPaused() { throw AIError.paused }
 
-            // 3. Detail
-            var picture = photoNow
-            let pixels = photoNow.extent.width * photoNow.extent.height
+            // 3. Light and colour. A chosen LUT or edit is stronger than the AI's own taste.
+            let hazeBack = giveBack(before: plain.oriented(turn), after: photoNow)
+            let cube = try toneCube(for: photoNow, insight: insight, stops: hazeBack, strength: table == nil ? insight.subject.tone : 0)
+
+            // 4. Detail, tile by tile. Each tile is blended and coloured at once, so 48 MP fits into memory.
+            let isLarge = photoNow.extent.width * photoNow.extent.height > 16_000_000
             var amount = min(insight.subject.detail + (isNoisy && insight.subject != .document ? 0.15 : 0), 0.85)
             if ProcessInfo.processInfo.thermalState == .critical { amount = 0 }
-            let isLarge = pixels > 16_000_000
             if isLarge { amount *= 0.7 }
-            let source = isLarge ? scaled(photoNow, by: 0.5) : photoNow
-            if amount > 0 || !isLarge {
-                let size = CGSize(width: source.extent.width * 2, height: source.extent.height * 2)
-                let base = isLarge ? photoNow : scaled(photoNow, by: 2)
-                if amount > 0, let detail = try addDetail(to: source, model: isNoisy ? "DetailClean" : "DetailSoft", isPaused: isPaused),
-                   let mask = mask(insight, amount: CGFloat(amount), size: size) {
-                    picture = CIImage(cgImage: detail).applyingFilter("CIBlendWithMask", parameters: [
-                        kCIInputBackgroundImageKey: base, kCIInputMaskImageKey: mask]).cropped(to: CGRect(origin: .zero, size: size))
-                } else {
-                    picture = base.cropped(to: CGRect(origin: .zero, size: size))
-                }
-            }
-
+            AIFinisher.step?("colour")
+            let finished = try makePicture(photoNow, isLarge: isLarge, model: isNoisy ? "DetailClean" : "DetailSoft", amount: CGFloat(amount),
+                                           insight: insight, cube: cube, isPaused: isPaused)
             AIFinisher.step?("detail")
-            // 4. Light and colour. A chosen LUT or edit is stronger than the AI's own taste.
-            let hazeBack = giveBack(before: plain.oriented(turn), after: photoNow)
-            if let cube = try toneCube(for: photoNow, insight: insight, stops: hazeBack, strength: table == nil ? insight.subject.tone : 0) {
-                guard let filter = CIFilter(name: "CIColorCubeWithColorSpace") else { throw AIError.failed }
-                filter.setValue(AIFinisher.cubeSize, forKey: "inputCubeDimension")
-                filter.setValue(cube.withUnsafeBufferPointer { Data(buffer: $0) }, forKey: "inputCubeData")
-                filter.setValue(space, forKey: "inputColorSpace")
-                filter.setValue(picture, forKey: kCIInputImageKey)
-                picture = filter.outputImage ?? picture
-            }
+            let picture = CIImage(cgImage: finished)
             if isPaused() { throw AIError.paused }
-            guard let data = PhotoGrader.finish(picture, original: photo, properties: plain.properties, table: table, strength: 1, effects: effects, quality: 0.9),
+            guard let data = PhotoGrader.finish(picture, finished: finished, original: photo, properties: plain.properties, table: table, strength: 1,
+                                                effects: effects, quality: 0.9),
                   !isPaused() else { throw isPaused() ? AIError.paused : AIError.failed }
-
+            context.clearCaches()
             AIFinisher.step?("write")
             var words = [insight.subject.rawValue]
             if fixer.lastHaze > 0.03 { words.append("haze removed") }
@@ -137,14 +121,27 @@ final class AIFinisher {
 
     // MARK: Detail
 
-    /// The photo in twice the size, made tile by tile.
-    private func addDetail(to image: CIImage, model name: String, isPaused: () -> Bool) throws -> CGImage? {
-        let model = try model(name)
-        let width = Int(image.extent.width), height = Int(image.extent.height)
+    /// The photo in twice the size (a large one keeps its size), with the AI's detail and colours.
+    private func makePicture(_ photo: CIImage, isLarge: Bool, model name: String, amount: CGFloat, insight: PhotoInsight, cube: [Float]?,
+                             isPaused: () -> Bool) throws -> CGImage {
+        let source = isLarge ? scaled(photo, by: 0.5) : photo
+        let base = isLarge ? photo : scaled(photo, by: 2)
+        let width = Int(source.extent.width), height = Int(source.extent.height)
         let t = AIFinisher.tile, p = AIFinisher.margin, step = t - 2 * p
         let row = width * 2 * 4
-        var result = Data(count: row * height * 2)
-        let endless = image.clampedToExtent()
+        let mask = amount > 0 ? self.mask(insight, amount: amount, size: CGSize(width: width * 2, height: height * 2)) : nil
+        let model = mask == nil ? nil : try self.model(name)
+        var colours: CIFilter?
+        if let cube {
+            guard let filter = CIFilter(name: "CIColorCubeWithColorSpace") else { throw AIError.failed }
+            filter.setValue(AIFinisher.cubeSize, forKey: "inputCubeDimension")
+            filter.setValue(cube.withUnsafeBufferPointer { Data(buffer: $0) }, forKey: "inputCubeData")
+            filter.setValue(space, forKey: "inputColorSpace")
+            colours = filter
+        }
+        guard width > 0, height > 0, let pixels = malloc(row * height * 2) else { throw AIError.failed }
+        let result = Data(bytesNoCopy: pixels, count: row * height * 2, deallocator: .free)     // frees the pixels in every case
+        let endless = source.clampedToExtent()
         var made: CVPixelBuffer?
         CVPixelBufferCreate(nil, t, t, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [String: Any]()] as CFDictionary, &made)
         guard let input = made else { throw AIError.failed }
@@ -152,32 +149,35 @@ final class AIFinisher {
             for left in stride(from: 0, to: width, by: step) {
                 if isPaused() { throw AIError.paused }
                 try autoreleasepool {
+                    let columns = min(step, width - left), rows = min(step, height - top)
                     // Core Image counts from the bottom, the result from the top.
-                    // Its zero point is also the corner of the buffer, so the picture is moved and not the frame.
-                    let part = endless.transformed(by: CGAffineTransform(translationX: CGFloat(p - left), y: CGFloat(top - p + t - height)))
-                    context.render(part, to: input, bounds: CGRect(x: 0, y: 0, width: t, height: t), colorSpace: space)
-                    let features = try MLDictionaryFeatureProvider(dictionary: ["photo": MLFeatureValue(pixelBuffer: input)])
-                    guard let output = try model.prediction(from: features).featureValue(for: "detail")?.imageBufferValue else { throw AIError.failed }
-                    CVPixelBufferLockBaseAddress(output, .readOnly)
-                    defer { CVPixelBufferUnlockBaseAddress(output, .readOnly) }
-                    guard let from = CVPixelBufferGetBaseAddress(output), CVPixelBufferGetPixelFormatType(output) == kCVPixelFormatType_32BGRA else {
-                        throw AIError.failed
+                    let place = CGRect(x: left * 2, y: (height - top - rows) * 2, width: columns * 2, height: rows * 2)
+                    var part = base.cropped(to: place)
+                    if let model, let mask {
+                        // The zero point of the picture is also the corner of the buffer, so the picture is moved and not the frame.
+                        let moved = endless.transformed(by: CGAffineTransform(translationX: CGFloat(p - left), y: CGFloat(top - p + t - height)))
+                        context.render(moved, to: input, bounds: CGRect(x: 0, y: 0, width: t, height: t), colorSpace: space)
+                        let features = try MLDictionaryFeatureProvider(dictionary: ["photo": MLFeatureValue(pixelBuffer: input)])
+                        guard let output = try model.prediction(from: features).featureValue(for: "detail")?.imageBufferValue else { throw AIError.failed }
+                        let detail = CIImage(cvPixelBuffer: output, options: [.colorSpace: space])
+                            .transformed(by: CGAffineTransform(translationX: CGFloat(2 * (left - p)), y: CGFloat(2 * (height - top + p - t))))
+                            .cropped(to: place)
+                        part = detail.applyingFilter("CIBlendWithMask", parameters: [
+                            kCIInputBackgroundImageKey: part, kCIInputMaskImageKey: mask.cropped(to: place)]).cropped(to: place)
                     }
-                    let outRow = CVPixelBufferGetBytesPerRow(output)
-                    let columns = min(step, width - left) * 2, rows = min(step, height - top) * 2
-                    result.withUnsafeMutableBytes { bytes in
-                        guard let to = bytes.baseAddress else { return }
-                        for y in 0..<rows {
-                            memcpy(to + (top * 2 + y) * row + left * 8, from + (y + 2 * p) * outRow + 2 * p * 4, columns * 4)
-                        }
+                    if let colours {
+                        colours.setValue(part, forKey: kCIInputImageKey)
+                        part = colours.outputImage ?? part
                     }
+                    context.render(part, toBitmap: pixels + top * 2 * row + left * 8, rowBytes: row, bounds: place, format: .RGBA8, colorSpace: space)
                 }
             }
         }
-        guard let provider = CGDataProvider(data: result as CFData) else { return nil }
-        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-        return CGImage(width: width * 2, height: height * 2, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row, space: space,
-                       bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        guard let provider = CGDataProvider(data: result as CFData),
+              let image = CGImage(width: width * 2, height: height * 2, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row, space: space,
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: provider, decode: nil,
+                                  shouldInterpolate: true, intent: .defaultIntent) else { throw AIError.failed }
+        return image
     }
 
     /// White where the AI's detail is used. Text is left out, faces get a little less.
