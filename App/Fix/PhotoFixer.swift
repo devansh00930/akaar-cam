@@ -194,7 +194,12 @@ final class PhotoFixer {
             (width, height) = (texture.width, texture.height)
             var raw = [Float16](repeating: 0, count: width * height * 4)
             texture.getBytes(&raw, bytesPerRow: width * 8, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
-            values = (0..<(width * height)).map { SIMD3(Float(raw[$0 * 4]), Float(raw[$0 * 4 + 1]), Float(raw[$0 * 4 + 2])) }
+            var list = [SIMD3<Float>](repeating: .zero, count: width * height)
+            for i in list.indices {
+                let r = Float(raw[i * 4]), g = Float(raw[i * 4 + 1]), b = Float(raw[i * 4 + 2])
+                list[i] = SIMD3<Float>(r, g, b)
+            }
+            values = list
         }
 
         @inline(__always) func at(_ u: Float, _ v: Float, _ p: UnsafePointer<SIMD3<Float>>) -> SIMD3<Float> {
