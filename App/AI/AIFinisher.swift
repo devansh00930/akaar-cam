@@ -144,8 +144,9 @@ final class AIFinisher {
                 if isPaused() { throw AIError.paused }
                 try autoreleasepool {
                     // Core Image counts from the bottom, the result from the top.
-                    let bounds = CGRect(x: left - p, y: height - (top - p + t), width: t, height: t)
-                    context.render(endless, to: input, bounds: bounds, colorSpace: space)
+                    // Its zero point is also the corner of the buffer, so the picture is moved and not the frame.
+                    let part = endless.transformed(by: CGAffineTransform(translationX: CGFloat(p - left), y: CGFloat(top - p + t - height)))
+                    context.render(part, to: input, bounds: CGRect(x: 0, y: 0, width: t, height: t), colorSpace: space)
                     let features = try MLDictionaryFeatureProvider(dictionary: ["photo": MLFeatureValue(pixelBuffer: input)])
                     guard let output = try model.prediction(from: features).featureValue(for: "detail")?.imageBufferValue else { throw AIError.failed }
                     CVPixelBufferLockBaseAddress(output, .readOnly)

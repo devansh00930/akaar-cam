@@ -115,6 +115,9 @@ struct CameraScreen: View {
             engine.setMode(.photo)
             engine.setPhotoLog(true)
             panel = .lut
+        case "ai":
+            engine.setMode(.photo)
+            panel = .fix
         case "photo":
             engine.setMode(.photo)
             engine.fakeShot()

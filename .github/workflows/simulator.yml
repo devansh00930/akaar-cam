@@ -47,7 +47,7 @@ jobs:
           xcrun simctl install "$ID" "$APP"
           for s in camera microphone photos-add; do xcrun simctl privacy "$ID" grant $s com.devansh.akaarcam || true; done
           shot() { xcrun simctl io "$ID" screenshot "$1.png" > /dev/null 2>&1; sips -Z 1000 -s format jpeg -s formatOptions 60 "$1.png" --out "$1.jpg" > /dev/null; echo "SHOT $1 BEGIN"; base64 -i "$1.jpg" | fold -w 200 | sed 's/^/IMG:/'; echo "SHOT $1 END"; }
-          for screen in none fix calibrate edit settings; do
+          for screen in none fix ai calibrate edit settings; do
             SIMCTL_CHILD_AKAAR_SCREEN=$screen xcrun simctl launch --terminate-running-process "$ID" com.devansh.akaarcam
             sleep 7
             xcrun simctl spawn "$ID" launchctl list | grep akaarcam && echo "ALIVE $screen" || echo "CRASHED $screen"
