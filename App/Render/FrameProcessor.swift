@@ -269,7 +269,7 @@ final class FrameProcessor {
             encoder.setTexture(texture, index: 0)
         case .normal(let buffer):
             pipeline = recordNormalPipeline
-            u.bt601 = FrameProcessor.usesBT601(buffer) ? 1 : 0 + (FrameProcessor.usesP3(buffer) ? 2 : 0)
+            u.bt601 = (FrameProcessor.usesBT601(buffer) ? 1 : 0) + (FrameProcessor.usesP3(buffer) ? 2 : 0)
             for index in 0..<2 {
                 guard let texture = plane(index, of: buffer, cache: inputCache, eightBit: true) else { continue }
                 inputs.append(texture)
@@ -386,7 +386,7 @@ final class FrameProcessor {
             encoder.setFragmentTexture(texture, index: 0)
         case .normal(let buffer):
             encoder.setRenderPipelineState(previewNormalPipeline)
-            u.bt601 = FrameProcessor.usesBT601(buffer) ? 1 : 0 + (FrameProcessor.usesP3(buffer) ? 2 : 0)
+            u.bt601 = (FrameProcessor.usesBT601(buffer) ? 1 : 0) + (FrameProcessor.usesP3(buffer) ? 2 : 0)
             for index in 0..<2 {
                 guard let texture = plane(index, of: buffer, cache: previewCache, eightBit: true) else { continue }
                 inputs.append(texture)

@@ -173,7 +173,7 @@ do {
     let data = try CIContext().heif10Representation(of: lamp, colorSpace: p3, options: [:])
     let done = PhotoGrader.grade(data, table: nil, strength: 1, repair: PhotoRepair(fixer: fixer, haze: 0.04, enhance: true))!
     let after = CIImage(data: done)!
-    let bright = value(after, 0.5 + 100.5 / 1024, 0.5, 3, space: p3), dark = value(after, 0.5 + 125.7 / 1024, 0.5, 3, space: p3)
+    let bright = value(after, 0.5 + 113.0 / 1024, 0.5, 3, space: p3), dark = value(after, 0.5 + 138.0 / 1024, 0.5, 3, space: p3)
     print("P3 red before 0.97/0.89, green 0.08 | after", bright, dark)
     check(bright[1] < 0.13 && bright[0] - dark[0] > 0.02 && bright[0] < 1.002, "strong red keeps its colour and rings")
 }
