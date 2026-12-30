@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import CoreImage
 import Foundation
@@ -46,14 +47,18 @@ final class PhotoFixer {
     private let processor: FrameProcessor
     private let pipeline: MTLComputePipelineState
     private let blank: MTLTexture
-    private let context = CIContext(options: [.cacheIntermediates: false])
+    private let context: CIContext
+    /// iOS gives no graphics chip to an app that is closed. This way takes the processor instead, without Enhance.
+    private let usesProcessor: Bool
     /// How much haze the last photo had. Only for a fixer that is used on one queue.
     private(set) var lastHaze: Float = 0
     private static let margin = 18      // 2 x the widest ring of finishPhoto
     private static let strip = 512
 
-    init(processor: FrameProcessor) throws {
+    init(processor: FrameProcessor, usesProcessor: Bool = false) throws {
         self.processor = processor
+        self.usesProcessor = usesProcessor
+        context = CIContext(options: [.useSoftwareRenderer: usesProcessor, .cacheIntermediates: false])
         pipeline = try processor.computePipeline("finishPhoto")
         guard let blank = PhotoFixer.texture(processor.device, .rgba16Float, 1, 1, [Float16](repeating: 1, count: 4), 8) else {
             throw ProcessorError.noMetal
@@ -80,6 +85,7 @@ final class PhotoFixer {
 
         // Everything that needs the whole picture is decided on a small copy.
         var veil = blank, guide = blank
+        var hazeMap: [SIMD3<Float>] = [], hazeWidth = 1, hazeHeight = 1
         if repair.dehaze > 0 || u.enhance > 0 {
             guard var small = smallCopy(image, extent: extent, space: input, isLight: isLight) else { return nil }
             let seenBefore = small.light
@@ -88,6 +94,7 @@ final class PhotoFixer {
             lastHaze = u.haze
             if u.haze > 0 {
                 let haze = PhotoPlan.veil(light: small.light, width: small.width, height: small.height)
+                (hazeMap, hazeWidth, hazeHeight) = (haze, small.width, small.height)
                 var pixels: [Float16] = []
                 for v in haze { pixels += [Float16(v.x), Float16(v.y), Float16(v.z), 1] }
                 veil = PhotoFixer.texture(processor.device, .rgba16Float, small.width, small.height, pixels, 8) ?? blank
@@ -126,6 +133,11 @@ final class PhotoFixer {
             }
         }
 
+        if usesProcessor {
+            guard !isLight, u.enhance == 0 else { return nil }
+            return runOnProcessor(image, extent: extent, u: u, gain: u.spot > 0 ? repair.fix.gain : nil,
+                                  haze: SmallMap(values: hazeMap, width: hazeWidth, height: hazeHeight), space: output)
+        }
         let margin = PhotoFixer.margin, strip = PhotoFixer.strip
         let rowBytes = width * 16, outBytes = width * 8
         guard let source = processor.device.makeBuffer(length: rowBytes * (strip + 2 * margin), options: .storageModeShared),
@@ -165,6 +177,100 @@ final class PhotoFixer {
         return CGImage(width: width, height: height, bitsPerComponent: 16, bitsPerPixel: 64, bytesPerRow: outBytes,
                        space: output, bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: true,
                        intent: .defaultIntent)
+    }
+
+    /// A small picture that is read between its points, like a texture.
+    private struct SmallMap {
+        var values: [SIMD3<Float>]
+        var width: Int
+        var height: Int
+
+        init(values: [SIMD3<Float>], width: Int, height: Int) {
+            (self.values, self.width, self.height) = (values, width, height)
+        }
+
+        init?(_ texture: MTLTexture) {
+            guard texture.pixelFormat == .rgba16Float else { return nil }
+            (width, height) = (texture.width, texture.height)
+            var raw = [Float16](repeating: 0, count: width * height * 4)
+            texture.getBytes(&raw, bytesPerRow: width * 8, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+            values = (0..<(width * height)).map { SIMD3(Float(raw[$0 * 4]), Float(raw[$0 * 4 + 1]), Float(raw[$0 * 4 + 2])) }
+        }
+
+        @inline(__always) func at(_ u: Float, _ v: Float, _ p: UnsafePointer<SIMD3<Float>>) -> SIMD3<Float> {
+            let x = min(max(u * Float(width) - 0.5, 0), Float(width - 1)), y = min(max(v * Float(height) - 0.5, 0), Float(height - 1))
+            let i = min(Int(x), max(width - 2, 0)), j = min(Int(y), max(height - 2, 0))
+            let r = min(i + 1, width - 1), b = min(j + 1, height - 1), fx = x - Float(i), fy = y - Float(j)
+            let top = p[j * width + i] + (p[j * width + r] - p[j * width + i]) * fx
+            let low = p[b * width + i] + (p[b * width + r] - p[b * width + i]) * fx
+            return top + (low - top) * fy
+        }
+    }
+
+    /// The same as finishPhoto in Shaders.txt without Enhance.
+    private func runOnProcessor(_ image: CIImage, extent: CGRect, u: PhotoUniforms, gain: MTLTexture?, haze: SmallMap,
+                                space: CGColorSpace) -> CGImage? {
+        let width = Int(extent.width), height = Int(extent.height), strip = PhotoFixer.strip, rowBytes = width * 16
+        let spots = gain.flatMap { SmallMap($0) }
+        guard let source = malloc(rowBytes * strip), let target = malloc(width * 8 * height) else { return nil }
+        defer { free(source) }
+        let result = Data(bytesNoCopy: target, count: width * 8 * height, deallocator: .free)
+        for top in stride(from: 0, to: height, by: strip) {
+            let rows = min(strip, height - top)
+            autoreleasepool {
+                context.render(image, toBitmap: source, rowBytes: rowBytes,
+                               bounds: CGRect(x: extent.minX, y: extent.maxY - CGFloat(top + rows), width: extent.width, height: CGFloat(rows)),
+                               format: .RGBAf, colorSpace: space)
+            }
+            let pixels = source.assumingMemoryBound(to: SIMD4<Float>.self), out = target.assumingMemoryBound(to: UInt16.self)
+            haze.values.withUnsafeBufferPointer { hazeValues in
+                (spots?.values ?? []).withUnsafeBufferPointer { spotValues in
+                    DispatchQueue.concurrentPerform(iterations: rows) { y in
+                        var count = Int32(width * 3)
+                        var light = [Float](repeating: 0, count: width * 3)
+                        var power = [Float](repeating: 1.1363636, count: width * 3)
+                        let line = pixels + y * width
+                        for x in 0..<width {
+                            for c in 0..<3 {
+                                let n = min(max(line[x][c], 0), 1)
+                                light[x * 3 + c] = n * 3.2179972 * 0.3488713 / (3.2179972 + 0.3488713 - n * 3.2179972)
+                            }
+                        }
+                        vvpowf(&light, power, light, &count)
+                        let v = (Float(y + top) + 0.5) / u.size.y
+                        for x in 0..<width {
+                            var c = SIMD3(light[x * 3], light[x * 3 + 1], light[x * 3 + 2])
+                            let h = (Float(x) + 0.5) / u.size.x
+                            if let spots, let base = spotValues.baseAddress {
+                                c *= spots.at(0.5 + (h - 0.5) * u.scale.x, 0.5 + (v - 0.5) * u.scale.y, base)
+                            }
+                            if u.haze > 0, let base = hazeValues.baseAddress {
+                                let all: SIMD3<Float> = c + haze.at(h, v, base) * u.haze + 0.00001
+                                c = c * c / all / (1 - u.haze)
+                            }
+                            light[x * 3] = max(c.x, 0)
+                            light[x * 3 + 1] = max(c.y, 0)
+                            light[x * 3 + 2] = max(c.z, 0)
+                        }
+                        for i in power.indices { power[i] = 0.88 }
+                        vvpowf(&light, power, light, &count)
+                        let to = out + (y + top) * width * 4
+                        for x in 0..<width {
+                            for c in 0..<3 {
+                                let p = light[x * 3 + c]
+                                let n = p * (3.2179972 + 0.3488713) / (3.2179972 * (0.3488713 + p))
+                                to[x * 4 + c] = UInt16(min(n, 1) * 65535 + 0.5)
+                            }
+                            to[x * 4 + 3] = 65535
+                        }
+                    }
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: result as CFData) else { return nil }
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)
+        return CGImage(width: width, height: height, bitsPerComponent: 16, bitsPerPixel: 64, bytesPerRow: width * 8, space: space,
+                       bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 
     func clearCaches() { context.clearCaches() }

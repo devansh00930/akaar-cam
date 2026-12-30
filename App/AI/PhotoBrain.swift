@@ -1,4 +1,5 @@
 import CoreImage
+import CoreML
 import Foundation
 import Vision
 
@@ -51,6 +52,19 @@ enum PhotoBrain {
         (.landscape, ["sky", "cloud", "mountain", "land", "outdoor", "ocean", "beach", "water_body", "sunset_sunrise", "road", "street", "building", "structure"])
     ]
 
+    /// iOS gives no graphics chip to an app that is closed, so Vision takes the Neural Engine or the processor.
+    static func avoidGraphics(_ request: VNRequest, _ isWanted: Bool = true) {
+        guard isWanted, let stages = try? request.supportedComputeStageDevices else { return }
+        for (stage, devices) in stages {
+            var engine: MLComputeDevice?, processor: MLComputeDevice?
+            for device in devices {
+                if case .neuralEngine = device { engine = device }
+                if case .cpu = device { processor = device }
+            }
+            if let device = engine ?? processor { request.setComputeDevice(device, for: stage) }
+        }
+    }
+
     /// `photo` is upright.
     static func look(at photo: CIImage, context: CIContext) -> PhotoInsight {
         var insight = PhotoInsight()
@@ -66,7 +80,10 @@ enum PhotoBrain {
         read.usesLanguageCorrection = false
         // One by one: when one of them is not available, the others still work.
         let handler = VNImageRequestHandler(cgImage: image)
-        for request in [classify, faces, read, lines] as [VNRequest] { try? handler.perform([request]) }
+        for request in [classify, faces, read, lines] as [VNRequest] {
+            avoidGraphics(request)
+            try? handler.perform([request])
+        }
 
         insight.faces = (faces.results ?? []).map(\.boundingBox).filter { $0.width > 0.03 }
         // The line finder also sees lines in leaves and cloth, so it only counts where something can be read.

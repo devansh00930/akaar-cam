@@ -44,7 +44,7 @@ private struct AIPill: View {
     private var text: String? {
         if let note = queue.note { return note }
         guard queue.waiting > 0 else { return nil }
-        return queue.waiting == 1 ? "AI is working. Keep the app open" : "AI is working, \(queue.waiting) photos left"
+        return queue.waiting == 1 ? "AI is working" : "AI is working, \(queue.waiting) photos left"
     }
 }
 

@@ -17,7 +17,7 @@ struct PhotoEffects {
 /// Applies a LUT and edits to a finished photo at full size.
 enum PhotoGrader {
     static let cubeSize = 48
-    private static let context = CIContext(options: [.cacheIntermediates: false])
+    private static let shared = CIContext(options: [.cacheIntermediates: false])
 
     /// A cube that takes a normal photo colour and returns the graded one (RGBA floats, red fastest).
     static func cube(for table: LUTTable, strength: Float) -> [Float] {
@@ -59,10 +59,12 @@ enum PhotoGrader {
     /// Edits, LUT and writing for an upright picture. `original` gives the HDR layer.
     /// `finished` are the same pixels in Display P3. They are used directly when there is nothing left to do.
     static func finish(_ image: CIImage, finished: CGImage? = nil, original: Data, properties: [String: Any], table: LUTTable?, strength: Float,
-                       effects: PhotoEffects, quality: Double = 0.95) -> Data? {
+                       effects: PhotoEffects, quality: Double = 0.95, context given: CIContext? = nil) -> Data? {
+        // A given context works without the graphics chip.
+        let context = given ?? shared
         guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         var output = image
-        if effects.blur > 0 { output = blurBackground(output, amount: effects.blur) }
+        if effects.blur > 0 { output = blurBackground(output, amount: effects.blur, context: context) }
         if effects.sharpen > 0 {
             output = output.applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": 0.9 * effects.sharpen,
                                                                              "inputRadius": 2.0])
@@ -82,17 +84,17 @@ enum PhotoGrader {
         // LUTs are made for sRGB. Without one the photo keeps the wider colours of the iPhone.
         let target = table == nil ? CGColorSpace(name: CGColorSpace.displayP3) ?? space : space
         let isDone = finished != nil && table == nil && effects.isEmpty
-        guard let picture = isDone ? finished : render(output, extent: image.extent.integral, space: target) else { return nil }
+        guard let picture = isDone ? finished : render(output, extent: image.extent.integral, space: target, context: context) else { return nil }
         context.clearCaches()
         // The HDR layer makes bright parts glow on the iPhone screen. It only fits a photo that still looks the same.
-        if table == nil, effects.blur == 0, let glow = HDRLayer(original) {
+        if table == nil, effects.blur == 0, let glow = HDRLayer(original, usesProcessor: given != nil) {
             let details = cleaned(properties, notes: glow.notes, quality: quality)
             // The check opens the photo in HDR. For a very large one a small copy with the same layer is enough.
             var small: Data?
             if picture.width * picture.height > 16_000_000 {
                 let k = 1500 / CGFloat(picture.width)
                 let copy = CIImage(cgImage: picture).transformed(by: CGAffineTransform(scaleX: k, y: k))
-                small = render(copy, extent: CGRect(x: 0, y: 0, width: 1500, height: (CGFloat(picture.height) * k).rounded(.down)), space: target)
+                small = render(copy, extent: CGRect(x: 0, y: 0, width: 1500, height: (CGFloat(picture.height) * k).rounded(.down)), space: target, context: context)
                     .flatMap { write($0, properties: details, glow: glow) }
                 if small == nil || !glow.isGood(in: small!) { return write(picture, properties: cleaned(properties, quality: quality)) }
             }
@@ -102,11 +104,15 @@ enum PhotoGrader {
     }
 
     /// Blurs everything behind a person. A photo without a person stays as it is.
-    private static func blurBackground(_ image: CIImage, amount: Float) -> CIImage {
+    private static func blurBackground(_ image: CIImage, amount: Float, context: CIContext) -> CIImage {
         let request = VNGeneratePersonSegmentationRequest()
         request.qualityLevel = .accurate
         request.outputPixelFormat = kCVPixelFormatType_OneComponent8
-        guard (try? VNImageRequestHandler(ciImage: image).perform([request])) != nil,
+        PhotoBrain.avoidGraphics(request, context !== shared)
+        let k = min(1, 2000 / max(image.extent.width, image.extent.height))
+        let view = image.transformed(by: CGAffineTransform(scaleX: k, y: k))
+        guard let picture = context.createCGImage(view, from: view.extent.insetBy(dx: 0.5, dy: 0.5).integral.intersection(view.extent.integral)),
+              (try? VNImageRequestHandler(cgImage: picture).perform([request])) != nil,
               let buffer = request.results?.first?.pixelBuffer else { return image }
         let small = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: NSNull()])
         let average = small.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: small.extent)])
@@ -149,7 +155,7 @@ enum PhotoGrader {
     }
 
     /// The finished pixels without a transparency channel. Made in strips, so 48 MP does not fill the memory.
-    private static func render(_ image: CIImage, extent: CGRect, space: CGColorSpace) -> CGImage? {
+    private static func render(_ image: CIImage, extent: CGRect, space: CGColorSpace, context: CIContext) -> CGImage? {
         let width = Int(extent.width), height = Int(extent.height), row = width * 4, strip = 1024
         guard width > 0, height > 0, let pixels = malloc(row * height) else { return nil }
         for top in stride(from: 0, to: height, by: strip) {
@@ -202,9 +208,10 @@ enum PhotoGrader {
 struct HDRLayer {
     let info: [String: Any]
     let notes: [String: Any]
-    private static let context = CIContext(options: [.workingColorSpace: NSNull(), .cacheIntermediates: false])
+    private let usesProcessor: Bool
 
-    init?(_ photo: Data) {
+    init?(_ photo: Data, usesProcessor: Bool = false) {
+        self.usesProcessor = usesProcessor
         guard let source = CGImageSourceCreateWithData(photo as CFData, nil),
               let old = CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeHDRGainMap) as? [String: Any],
               let bytes = old[kCGImageAuxiliaryDataInfoData as String] as? Data,
@@ -226,7 +233,7 @@ struct HDRLayer {
         var turned = Data(count: newRow * Int(extent.height))
         turned.withUnsafeMutableBytes { buffer in
             guard let base = buffer.baseAddress else { return }
-            HDRLayer.context.render(layer, toBitmap: base, rowBytes: newRow, bounds: extent, format: .L8, colorSpace: nil)
+            CIContext(options: [.workingColorSpace: NSNull(), .useSoftwareRenderer: usesProcessor, .cacheIntermediates: false]).render(layer, toBitmap: base, rowBytes: newRow, bounds: extent, format: .L8, colorSpace: nil)
         }
         var next: [String: Any] = [
             kCGImageAuxiliaryDataInfoData as String: turned,
@@ -246,7 +253,7 @@ struct HDRLayer {
         func level(_ options: [CIImageOption: Any]) -> Float? {
             guard let image = CIImage(data: photo, options: options), image.extent.width > 0 else { return nil }
             var pixel = [Float](repeating: 0, count: 4)
-            CIContext().render(image.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: image.extent)]),
+            CIContext(options: [.useSoftwareRenderer: usesProcessor]).render(image.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: image.extent)]),
                                toBitmap: &pixel, rowBytes: 16, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBAf,
                                colorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB))
             return pixel[1]

@@ -228,11 +228,12 @@ final class CameraEngine: NSObject, ObservableObject {
             guideMaker = try? GuideMaker(processor: processor)
             photoFixer = try? PhotoFixer(processor: processor)
             // Its own fixer, because it works next to the camera.
-            if let own = try? PhotoFixer(processor: processor) { ai = AIQueue(finisher: AIFinisher(fixer: own)) }
+            if let own = try? PhotoFixer(processor: processor, usesProcessor: true) { ai = AIQueue(finisher: AIFinisher(fixer: own)) }
         }
         for lens in Lens.calibrated {
             if let map = SpotStore.load(lens.rawValue) { spotMaps[lens] = map }
         }
+        ai?.isHeld = { [weak self] in self?.isRecording == true }
         ai?.spotGain = { [weak self] name in
             guard let self, let lens = Lens(rawValue: name), let map = spotMaps[lens] else { return nil }
             return gainTexture(for: lens, map: map)

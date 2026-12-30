@@ -21,7 +21,7 @@ jobs:
       - name: Check photo grading
         run: |
           mkdir -p build/test && cp tools/tests/photo_test.swift build/test/main.swift && cp App/Resources/Shaders.txt build/test/
-          swiftc -O build/test/main.swift App/Render/FrameProcessor.swift App/Render/NoiseReducer.swift App/Render/BackdropMaker.swift App/Render/PersonMask.swift App/Render/RawDeveloper.swift App/Render/ColorMath.swift App/Render/PhotoGrader.swift App/Render/LogPhoto.swift App/LUT/Thumbnails.swift App/LUT/Edits.swift App/Fix/*.swift -o build/test/photo
+          swiftc -O build/test/main.swift App/AI/PhotoBrain.swift App/Render/FrameProcessor.swift App/Render/NoiseReducer.swift App/Render/BackdropMaker.swift App/Render/PersonMask.swift App/Render/RawDeveloper.swift App/Render/ColorMath.swift App/Render/PhotoGrader.swift App/Render/LogPhoto.swift App/LUT/Thumbnails.swift App/LUT/Edits.swift App/Fix/*.swift -o build/test/photo
           ./build/test/photo
 
       - name: Create Xcode project
@@ -68,7 +68,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v2.1-build${{ github.run_number }}"
+          TAG="v2.2-build${{ github.run_number }}"
           gh release create "$TAG" AkaarCam.ipa --target "$GITHUB_SHA" \
-            --title "Akaar Cam 2.1 (build ${{ github.run_number }})" \
+            --title "Akaar Cam 2.2 (build ${{ github.run_number }})" \
             --notes "Install AkaarCam.ipa with Sideloadly. Steps are in the README."

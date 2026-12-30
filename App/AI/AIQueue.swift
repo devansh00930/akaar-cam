@@ -11,6 +11,8 @@ final class AIQueue: ObservableObject {
 
     /// Called with the saved photo and its small picture.
     var didSave: ((String, CGImage?) -> Void)?
+    /// True while something more important runs, like a recording.
+    var isHeld: () -> Bool = { false }
     var spotGain: ((String) -> MTLTexture?)?
 
     private struct Ticket: Codable {
@@ -36,6 +38,11 @@ final class AIQueue: ObservableObject {
     private var noteCount = 0
     private let lock = NSLock()
     private var paused = false
+    private var background = UIBackgroundTaskIdentifier.invalid     // main, about 30 seconds after closing
+    private var long: AKLongWork?                                   // main, as long as needed, iOS 26 and later
+    private var longName: String?                                   // main, asked for or running
+    private var finishedInLong = 0
+    private var lastProgress = Date.distantPast
     private let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("AIQueue", isDirectory: true)
 
@@ -59,7 +66,77 @@ final class AIQueue: ObservableObject {
         lock.unlock()
     }
 
-    @objc private func closed() { setPaused(true) }
+    @objc private func closed() {
+        // Without any time from iOS the photo waits until the app is open again.
+        if long == nil, background == .invalid { setPaused(true) }
+        Diagnostics.shared.note("closed with \(jobs.count) AI photos, long time: \(long != nil), short time: \(background != .invalid)")
+    }
+
+    // MARK: Time after closing
+
+    private func askForTime() {
+        if background == .invalid {
+            background = UIApplication.shared.beginBackgroundTask(withName: "AI photo") { [weak self] in self?.shortTimeEnded() }
+        }
+        guard longName == nil, AKLongWork.isAvailable, UIApplication.shared.applicationState != .background,
+              let bundle = Bundle.main.bundleIdentifier else { return }
+        let name = "\(bundle).ai.\(UUID().uuidString)"
+        longName = name
+        finishedInLong = 0
+        let problem = AKLongWork.start(withIdentifier: name, title: "AI Enhance", subtitle: subtitle, began: { [weak self] work in
+            guard let self, longName == name, !jobs.isEmpty else { return work.finish(true) }
+            long = work
+            report(0)
+        }, expired: { [weak self] work in
+            work.finish(false)
+            guard let self, longName == name else { return }
+            long = nil
+            longName = nil
+            Diagnostics.shared.note("iOS ended the long time")
+            if UIApplication.shared.applicationState == .background, background == .invalid { setPaused(true) }
+        })
+        if let problem {
+            longName = nil
+            Diagnostics.shared.note("no long time: \(problem), \(name)")
+        }
+    }
+
+    private func shortTimeEnded() {
+        if long == nil { setPaused(true) }
+        guard background != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(background)
+        background = .invalid
+    }
+
+    private func giveBackTime() {
+        if let long {
+            long.finish(true)
+        } else if let longName {
+            AKLongWork.cancel(longName)
+        }
+        long = nil
+        longName = nil
+        if background != .invalid {
+            UIApplication.shared.endBackgroundTask(background)
+            background = .invalid
+        }
+    }
+
+    private var subtitle: String { jobs.count <= 1 ? "Finishing your photo" : "\(jobs.count) photos left" }
+
+    /// 0...1 of the photo in work
+    private func report(_ part: Double) {
+        long?.setDone(Int64((Double(finishedInLong) + part) * 1000), of: Int64((finishedInLong + max(jobs.count, 1)) * 1000))
+        long?.setTitle("AI Enhance", subtitle: subtitle)
+    }
+
+    /// Called for each tile, on the AI queue.
+    private func moved(_ part: Double) {
+        while isHeld(), !isPaused { Thread.sleep(forTimeInterval: 0.5) }
+        guard Date().timeIntervalSince(lastProgress) > 0.5 else { return }
+        lastProgress = Date()
+        DispatchQueue.main.async { self.report(part) }
+    }
 
     @objc private func opened() {
         setPaused(false)
@@ -139,27 +216,35 @@ final class AIQueue: ObservableObject {
     }
 
     private func work() {
-        guard !isWorking, !isPaused, let job = jobs.first else { return }
+        guard !isWorking else { return }
+        guard let job = jobs.first else { return giveBackTime() }
+        guard !isPaused else { return }
         isWorking = true
+        askForTime()
         let file = folder.appendingPathComponent(job.name + ".photo")
         queue.async { [self] in
             guard let data = try? Data(contentsOf: file) else { return DispatchQueue.main.async { self.ended(job, nil, nil) } }
-            // A photo that made iOS close the app twice is saved as it is, or the app would close again and again.
+            // A photo that made iOS close the app three times is saved as it is, or the app would close again and again.
             let marker = folder.appendingPathComponent(job.name + ".try")
             let tries = (try? Data(contentsOf: marker))?.count ?? 0
-            if tries >= 2 { return save(data, job, "AI did not work, original saved") }
+            if tries >= 3 { return save(data, job, "AI did not work, original saved") }
             try? Data(count: tries + 1).write(to: marker)
             let began = Date()
             do {
                 let result = try guarded {
-                    try self.finisher.finish(data, fix: job.fix, table: self.table(job.name), effects: job.effects, isPaused: { self.isPaused })
+                    try self.finisher.finish(data, fix: job.fix, table: self.table(job.name), effects: job.effects, isPaused: { self.isPaused },
+                                             progress: { self.moved($0) })
                 }
-                Diagnostics.shared.note(String(format: "AI %.1f s: %@ | %@ | %d faces, %d text", Date().timeIntervalSince(began), result.summary,
+                Diagnostics.shared.note(String(format: "AI %.1f s, %@: %@ | %@ | %d faces, %d text", Date().timeIntervalSince(began), self.finisher.engineName, result.summary,
                                                result.insight.labels.joined(separator: " "), result.insight.faces.count, result.insight.text.count))
                 save(result.data, job, result.summary)
             } catch AIError.paused {
                 try? FileManager.default.removeItem(at: marker)
-                DispatchQueue.main.async { self.isWorking = false }      // goes on when the app is open again
+                // Goes on when the app is open again. It may already be.
+                DispatchQueue.main.async {
+                    self.isWorking = false
+                    self.work()
+                }
             } catch {
                 Diagnostics.shared.note("AI failed: \(error.localizedDescription)")
                 DispatchQueue.main.async {
@@ -200,10 +285,11 @@ final class AIQueue: ObservableObject {
         if let job {
             remove(job.name)
             jobs.removeAll { $0.name == job.name }
+            finishedInLong += 1
         }
         waiting = jobs.count
         show(text)
-        if job != nil { work() }
+        if job != nil { work() } else { giveBackTime() }
     }
 
     private func show(_ text: String?) {

@@ -12,7 +12,7 @@ let context = CIContext()
 let p3 = CGColorSpace(name: CGColorSpace.displayP3)!
 let processor = try FrameProcessor()
 AIFinisher.units = .cpuOnly        // the build machine has no Neural Engine
-let finisher = AIFinisher(fixer: try PhotoFixer(processor: processor))
+let finisher = AIFinisher(fixer: try PhotoFixer(processor: processor, usesProcessor: true))
 
 // The colour model must say the same as the original one: 1.3106 0.8493 -1.2105
 var ramp: [SIMD3<Float>] = []
@@ -155,5 +155,32 @@ for width in [3024.0, 6048.0] {
     clock = began
     let result = try finisher.finish(large, fix: LensFix(), table: nil, effects: PhotoEffects())
     print("AI TEST large", result.summary, Date().timeIntervalSince(began), "s, memory", memory())
+}
+// The processor must make the same picture as the graphics chip: haze and spots
+do {
+    let photo = CIImage(contentsOf: URL(fileURLWithPath: "build/samples/1.jpg"))!
+    var gains: [Float] = []
+    for y in 0..<48 { for x in 0..<64 { let g: Float = hypot(Float(x) - 20, Float(y) - 12) < 6 ? 1.2 : 1; gains += [g, g, g] } }
+    var fix = LensFix()
+    fix.gain = processor.gainTexture(SpotMap(width: 64, height: 48, gains: gains, fieldOfView: 70, spots: [], date: Date()))
+    fix.uniforms.spot = 1
+    fix.uniforms.scale = SIMD2(0.8, 0.8)
+    var pictures: [CIImage] = []
+    for way in [false, true] {
+        let fixer = try PhotoFixer(processor: processor, usesProcessor: way)
+        var repair = PhotoRepair(fixer: fixer, fix: fix, dehaze: 0.6)
+        repair.isStrong = true
+        let began = Date()
+        pictures.append(CIImage(cgImage: fixer.run(photo, repair: repair, isLight: false)!))
+        print("AI TEST fix on", way ? "processor" : "graphics", String(format: "%.2f s", Date().timeIntervalSince(began)), "haze", fixer.lastHaze)
+    }
+    var worst: Float = 0
+    for y in 0..<12 { for x in 0..<16 {
+        let part = CGRect(x: 20 + x * 120, y: 20 + y * 120, width: 24, height: 24)
+        let d = average(pictures[0], part) - average(pictures[1], part)
+        worst = max(worst, abs(d.x), abs(d.y), abs(d.z))
+    } }
+    print("AI TEST largest difference", worst)
+    if worst > 0.012 { fail("processor and graphics chip disagree") }
 }
 print("AI TEST done")

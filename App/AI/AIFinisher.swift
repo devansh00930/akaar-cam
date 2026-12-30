@@ -20,7 +20,8 @@ enum AIError: LocalizedError {
 }
 
 /// The photo AI: understands the photo, takes off haze and noise, adds detail and sets light and colour.
-/// Call on one serial queue.
+/// Call on one serial queue. It never uses the graphics chip, because iOS takes that away when the app is closed.
+/// `fixer` must be made with usesProcessor.
 final class AIFinisher {
     struct Result {
         let data: Data
@@ -29,9 +30,10 @@ final class AIFinisher {
     }
 
     private let fixer: PhotoFixer
-    private let context = CIContext(options: [.cacheIntermediates: false])
+    private let context = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
     private let space = CGColorSpace(name: CGColorSpace.displayP3)!
     private var models: [String: MLModel] = [:]
+    private var units = AIFinisher.units
     /// Three colour tables, red fastest. The tone model says how to mix them.
     private lazy var tables: [Float] = {
         guard let url = Bundle.main.url(forResource: "tone", withExtension: "bin"), let data = try? Data(contentsOf: url) else { return [] }
@@ -46,11 +48,31 @@ final class AIFinisher {
 
     init(fixer: PhotoFixer) { self.fixer = fixer }
 
+    /// When the Neural Engine refuses, for example in a closed app, the processor does the same more slowly.
+    private func predict(_ name: String, _ features: MLFeatureProvider) throws -> MLFeatureProvider {
+        do { return try model(name).prediction(from: features) } catch {
+            guard units != .cpuOnly else { throw error }
+            Diagnostics.shared.note("Neural Engine refused: \(error.localizedDescription)")
+            units = .cpuOnly
+            models = [:]
+            return try model(name).prediction(from: features)
+        }
+    }
+
+    var engineName: String { units == .cpuOnly ? "processor" : "Neural Engine" }
+
+    /// Try the Neural Engine again for the next photo.
+    private func resetUnits() {
+        guard units != AIFinisher.units else { return }
+        units = AIFinisher.units
+        models = [:]
+    }
+
     private func model(_ name: String) throws -> MLModel {
         if let model = models[name] { return model }
         guard let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc") else { throw AIError.missingModel }
         let setup = MLModelConfiguration()
-        setup.computeUnits = AIFinisher.units
+        setup.computeUnits = units
         let model = try MLModel(contentsOf: url, configuration: setup)
         models[name] = model
         return model
@@ -58,8 +80,9 @@ final class AIFinisher {
 
     /// `isPaused` is asked all the time: iOS gives no graphics to an app in the background.
     func finish(_ photo: Data, fix: LensFix, table: LUTTable?, effects: PhotoEffects,
-                isPaused: () -> Bool = { false }) throws -> Result {
-        try autoreleasepool {
+                isPaused: () -> Bool = { false }, progress: (Double) -> Void = { _ in }) throws -> Result {
+        resetUnits()
+        return try autoreleasepool {
             guard let plain = CIImage(data: photo) else { throw AIError.failed }
             let turn = CGImagePropertyOrientation(rawValue: (plain.properties[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 1) ?? .up
 
@@ -99,12 +122,12 @@ final class AIFinisher {
             if isLarge { amount *= 0.7 }
             AIFinisher.step?("colour")
             let finished = try makePicture(photoNow, isLarge: isLarge, model: isNoisy ? "DetailClean" : "DetailSoft", amount: CGFloat(amount),
-                                           insight: insight, cube: cube, isPaused: isPaused)
+                                           insight: insight, cube: cube, isPaused: isPaused, progress: progress)
             AIFinisher.step?("detail")
             let picture = CIImage(cgImage: finished)
             if isPaused() { throw AIError.paused }
             guard let data = PhotoGrader.finish(picture, finished: finished, original: photo, properties: plain.properties, table: table, strength: 1,
-                                                effects: effects, quality: 0.9),
+                                                effects: effects, quality: 0.9, context: context),
                   !isPaused() else { throw isPaused() ? AIError.paused : AIError.failed }
             context.clearCaches()
             AIFinisher.step?("write")
@@ -147,14 +170,13 @@ final class AIFinisher {
 
     /// The photo in twice the size (a large one keeps its size), with the AI's detail and colours.
     private func makePicture(_ photo: CIImage, isLarge: Bool, model name: String, amount: CGFloat, insight: PhotoInsight, cube: [Float]?,
-                             isPaused: () -> Bool) throws -> CGImage {
+                             isPaused: () -> Bool, progress: (Double) -> Void) throws -> CGImage {
         guard let source = isLarge ? stored(scaled(photo, by: 0.5), isExact: true) : photo else { throw AIError.failed }
         let base = isLarge ? photo : scaled(photo, by: 2)
         let width = Int(source.extent.width), height = Int(source.extent.height)
         let t = AIFinisher.tile, p = AIFinisher.margin, step = t - 2 * p
         let row = width * 2 * 4
         let mask = amount > 0 ? self.mask(insight, amount: amount, size: CGSize(width: width * 2, height: height * 2)) : nil
-        let model = mask == nil ? nil : try self.model(name)
         var colours: CIFilter?
         if let cube {
             guard let filter = CIFilter(name: "CIColorCubeWithColorSpace") else { throw AIError.failed }
@@ -172,17 +194,18 @@ final class AIFinisher {
         for top in stride(from: 0, to: height, by: step) {
             for left in stride(from: 0, to: width, by: step) {
                 if isPaused() { throw AIError.paused }
+                progress((Double(top / step) + Double(left) / Double(width)) / Double((height + step - 1) / step) * 0.9 + 0.05)
                 try autoreleasepool {
                     let columns = min(step, width - left), rows = min(step, height - top)
                     // Core Image counts from the bottom, the result from the top.
                     let place = CGRect(x: left * 2, y: (height - top - rows) * 2, width: columns * 2, height: rows * 2)
                     var part = base.cropped(to: place)
-                    if let model, let mask {
+                    if let mask {
                         // The zero point of the picture is also the corner of the buffer, so the picture is moved and not the frame.
                         let moved = endless.transformed(by: CGAffineTransform(translationX: CGFloat(p - left), y: CGFloat(top - p + t - height)))
                         context.render(moved, to: input, bounds: CGRect(x: 0, y: 0, width: t, height: t), colorSpace: space)
                         let features = try MLDictionaryFeatureProvider(dictionary: ["photo": MLFeatureValue(pixelBuffer: input)])
-                        guard let output = try model.prediction(from: features).featureValue(for: "detail")?.imageBufferValue else { throw AIError.failed }
+                        guard let output = try predict(name, features).featureValue(for: "detail")?.imageBufferValue else { throw AIError.failed }
                         let detail = CIImage(cvPixelBuffer: output, options: [.colorSpace: space])
                             .transformed(by: CGAffineTransform(translationX: CGFloat(2 * (left - p)), y: CGFloat(2 * (height - top + p - t))))
                             .cropped(to: place)
@@ -280,7 +303,7 @@ final class AIFinisher {
         }
         CVPixelBufferUnlockBaseAddress(buffer, [])
         let features = try MLDictionaryFeatureProvider(dictionary: ["photo": MLFeatureValue(pixelBuffer: buffer)])
-        guard let output = try model("ToneBrain").prediction(from: features).featureValue(for: "weights")?.multiArrayValue, output.count == 3 else {
+        guard let output = try predict("ToneBrain", features).featureValue(for: "weights")?.multiArrayValue, output.count == 3 else {
             throw AIError.failed
         }
         return (0..<3).map { output[$0].floatValue }
