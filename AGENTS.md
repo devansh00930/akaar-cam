@@ -13,11 +13,12 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 ## State on 31 Dec 2026
 
 - Version 2.0 is on the phone.
-- Version 2.1 (AI Enhance) is finished in `main`. All tests and the simulator check passed. **No IPA exists yet**: the Build IPA run was not started because the free GitHub Actions minutes for private repos were used up, or because of a billing problem on the account.
+- Version 2.1 (AI Enhance) is finished and built: release `v2.1-build17`. All tests and the simulator check passed. Not installed on the phone yet.
+- The repo is public now, so builds are free. The free arm64 Macs of GitHub can be busy for a long time ("job was not acquired by Runner"). Then use the branch `build-intel`: the same build on `macos-15-intel` without the photo test, which needs Apple silicon. Merge `main` into it first.
 
 ### Next steps
 
-1. When the repo is public or the minutes are back: `gh workflow run "Build IPA" --repo devansh00930/akaar-cam`. It takes 1 to 2 minutes and publishes `AkaarCam.ipa` under Releases (`v2.1-buildN`). If the run is refused because of billing, tell him. Do not move the repo to a second free account, GitHub allows one per person.
+1. Download `AkaarCam.ipa` from the newest release.
 2. Install with Sideloadly on his PC: iPhone on cable, choose the new IPA, he signs in, Start. Free Apple ID: the app runs 7 days, then install again. The 2.0 on the phone ends about 6 Jan 2027.
 3. Ask him to test 2.1 on the phone and to send Settings > Send problem report. Lines starting with `AI` show the time per photo and what was recognised. Time and memory on the phone are not known yet. On the build Mac (CPU only) one 12 MP photo took about 63 s and roughly 900 MB on top.
 4. 2.0 was never confirmed by him either: colour of Simple video (was yellow in 1.9) and brightness of Log photos.
@@ -32,7 +33,7 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 - There is no local build on Windows. Everything runs on GitHub's Macs.
 - Push to `main`: Build IPA (device build and release).
 - Push to `simulator-check`: all tests in `tools/tests`, app start in the simulator, screenshots printed as base64 between `SHOT name BEGIN` and `SHOT name END` in the log. Takes 5 to 8 minutes. Count `ALIVE` in the log (7 expected) and look for `error:`.
-- macOS minutes count 10x in a private repo (about 200 real minutes a month). Collect changes before you push. Use `[skip ci]` for text changes.
+- If the repo becomes private again, macOS minutes count 10x (about 200 real minutes a month). Collect changes before you push. Use `[skip ci]` for text changes.
 - **Look at the pictures** (`p_ai_1` to `p_ai_6`, `p_fix_*`), not only at the test results. Wrong AI tiles once passed almost all tests.
 - New version: change `MARKETING_VERSION` in `project.yml` and the release name in `.github/workflows/build.yml`.
 - A new Swift file that the tests use must be in the source lists of both workflows.
