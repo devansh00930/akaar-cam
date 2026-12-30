@@ -80,8 +80,9 @@ final class PhotoFixer {
                 for v in haze { pixels += [Float16(v.x), Float16(v.y), Float16(v.z), 1] }
                 veil = PhotoFixer.texture(processor.device, .rgba16Float, small.width, small.height, pixels, 8) ?? blank
                 for i in small.light.indices {
-                    let seen = max(small.light[i], SIMD3(repeating: 0))
-                    small.light[i] = seen * seen / (seen + haze[i] * u.haze + 0.00001) / (1 - u.haze)
+                    let seen: SIMD3<Float> = pointwiseMax(small.light[i], .zero)
+                    let all: SIMD3<Float> = seen + haze[i] * u.haze + 0.00001
+                    small.light[i] = seen * seen / all / (1 - u.haze)
                 }
             }
             if u.enhance > 0 {
@@ -164,8 +165,8 @@ final class PhotoFixer {
         let values = pixels(moved, CGRect(x: 0, y: 0, width: width, height: height), space)
         let light = values.map { v -> SIMD3<Float> in
             let c = SIMD3(v.x, v.y, v.z)
-            if isLight { return max(c, SIMD3(repeating: 0)) }
-            let n = min(max(c, SIMD3(repeating: 0)), SIMD3(repeating: 1))
+            if isLight { return pointwiseMax(c, .zero) }
+            let n: SIMD3<Float> = pointwiseMin(pointwiseMax(c, .zero), .one)
             return SIMD3(PhotoPlan.light(n.x), PhotoPlan.light(n.y), PhotoPlan.light(n.z))
         }
         return (light, width, height)
