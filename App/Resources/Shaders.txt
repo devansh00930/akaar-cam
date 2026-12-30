@@ -788,10 +788,35 @@ struct PhotoUniforms {
     uint rows;         // rows in the input
     uint skip;         // rows above the part that are only there for sharpening
     uint reach;        // 1 for 12 MP, 2 for 48 MP
+    float grain;       // 0 = none
+    float unused;
 };
 
 static float stopsOf(float3 light) {
     return log2(max(dot(light, float3(0.2126f, 0.7152f, 0.0722f)), 0.0004f));
+}
+
+// Faint texture gets more, hard edges only a little, so nothing looks drawn. Differences are in stops.
+static float textured(float d, float noise, float strong, float faint) {
+    float sure = mix(0.4f, 1.0f, smoothstep(noise, 3.0f * noise, abs(d)));
+    float small = d / 0.09f;
+    return d * sure * (strong + faint / (1.0f + small * small));
+}
+
+static float grainAt(uint x, uint y, uint seed) {
+    uint h = x * 374761393u + y * 668265263u + seed * 2246822519u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h = h ^ (h >> 16);
+    return float(h & 65535u) / 32767.5f - 1.0f;
+}
+
+// Fine natural grain, brightness only: single points mixed with soft ones of two pixels
+static float filmGrain(uint2 p, uint size, uint seed) {
+    uint2 a = p / size, c = p / (size * 2u);
+    float2 f = (float2(float(p.x % (size * 2u)), float(p.y % (size * 2u))) + 0.5f) / float(size * 2u);
+    float top = mix(grainAt(c.x, c.y, seed + 7u), grainAt(c.x + 1u, c.y, seed + 7u), f.x);
+    float low = mix(grainAt(c.x, c.y + 1u, seed + 7u), grainAt(c.x + 1u, c.y + 1u, seed + 7u), f.x);
+    return 0.45f * grainAt(a.x, a.y, seed) + 0.9f * mix(top, low, f.y);
 }
 
 kernel void finishPhoto(device const float4 *in              [[buffer(0)]],
@@ -834,10 +859,10 @@ kernel void finishPhoto(device const float4 *in              [[buffer(0)]],
                 }
             }
             float fine = here - ring[0], wide = ring[0] - ring[1], broad = ring[1] - ring[2];
-            fine *= smoothstep(u.noise * 0.8f, 2.4f * u.noise, abs(fine));
-            wide *= smoothstep(u.noise * 0.6f, 2.0f * u.noise, abs(wide));
-            broad *= smoothstep(u.noise * 0.45f, 1.5f * u.noise, abs(broad));
-            float edge = clamp((fine + 0.7f * wide + 0.5f * broad) * u.sharpen, -0.5f, 0.42f);
+            float dark = 1.0f + 2.0f * (1.0f - smoothstep(-8.0f, -4.5f, here));
+            float edge = textured(fine, u.noise * dark, 0.9f, 0.9f) + textured(wide, u.noise * 0.6f * dark, 0.35f, 0.65f)
+                       + 0.15f * broad * smoothstep(u.noise * 0.45f, 1.5f * u.noise, abs(broad));
+            edge = clamp(edge * u.sharpen, -0.4f, 0.32f);
 
             float now = stopsOf(light);
             float2 ab = guide.sample(s, uv).rg;
@@ -850,7 +875,7 @@ kernel void finishPhoto(device const float4 *in              [[buffer(0)]],
             float skin = before.x > before.y && before.y > before.z
                 ? smoothstep(0.08f, 0.22f, hue) * (1.0f - smoothstep(0.62f, 0.8f, hue))
                   * smoothstep(0.2f, 0.35f, rich) * (1.0f - smoothstep(0.82f, 0.93f, rich)) : 0.0f;
-            edge *= 1.0f - 0.7f * skin;
+            edge *= 1.0f - 0.55f * skin;
             target -= (now - base) * (u.detail - 1.0f) * 0.7f * skin;
             float deep = smoothstep(-9.0f, -5.0f, now);        // the darkest areas are mostly noise
             float change = exp2(mix(u.lift * 0.5f, target - now + edge, deep));
@@ -860,6 +885,11 @@ kernel void finishPhoto(device const float4 *in              [[buffer(0)]],
                 change = 1.0f + room * (1.0f - exp(-(change - 1.0f) / room));
             }
             light *= change;
+            if (u.grain > 0.0f) {
+                // Little in bright parts, more in the middle and in the dark, half on skin
+                float amount = u.grain * mix(0.026f, 0.011f, smoothstep(-3.2f, -0.6f, now)) * smoothstep(-10.0f, -6.5f, now) * (1.0f - 0.5f * skin);
+                light *= exp2(amount * 2.6f * filmGrain(uint2(gid.x, uint(float(gid.y) + u.top)), u.reach, uint(u.size.x) + uint(max(u.lift + 1.0f, 0.0f) * 100000.0f)));
+            }
         }
         result = u.isLight > 0.5f ? logOf(light) : lightToNormal(light);
         if (u.enhance > 0.5f && u.isLight < 0.5f) {

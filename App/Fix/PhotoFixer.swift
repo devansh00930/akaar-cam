@@ -23,6 +23,8 @@ struct PhotoUniforms {
     var rows: UInt32 = 0
     var skip: UInt32 = 0
     var reach: UInt32 = 1
+    var grain: Float = 0
+    var unused: Float = 0
 }
 
 /// What to do to a photo before a LUT touches it.
@@ -97,7 +99,9 @@ final class PhotoFixer {
                 u.sharpen = plan.sharpen
                 u.black = plan.black
                 u.vibrance = plan.vibrance
+                u.grain = 1
                 if isLight || repair.keepsLight {
+                    u.grain = 0
                     u.lift = 0
                     u.squeeze = 1
                     u.black = 0
@@ -207,7 +211,7 @@ final class PhotoFixer {
             }
         }
         found.sort()
-        return min(max(found[2], 0.012), 0.3)
+        return min(max(found[0], 0.01), 0.3)
     }
 
     private static func texture<T>(_ device: MTLDevice, _ format: MTLPixelFormat, _ width: Int, _ height: Int,

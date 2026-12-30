@@ -155,7 +155,7 @@ enum PhotoGrader {
         }
         if let notes { kept[kCGImagePropertyMakerAppleDictionary as String] = notes }
         kept[kCGImagePropertyOrientation as String] = 1
-        kept[kCGImageDestinationLossyCompressionQuality as String] = 0.92
+        kept[kCGImageDestinationLossyCompressionQuality as String] = 0.95
         return kept
     }
 

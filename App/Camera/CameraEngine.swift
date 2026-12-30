@@ -1660,7 +1660,11 @@ final class CameraEngine: NSObject, ObservableObject {
             if raw != 0, photoOutput.availableRawPhotoPixelFormatTypes.contains(raw) {
                 settings = AVCapturePhotoSettings(rawPixelFormatType: raw)
             } else if photoOutput.availablePhotoCodecTypes.contains(.hevc) {
-                settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+                settings = AVCapturePhotoSettings(format: [
+                    AVVideoCodecKey: AVVideoCodecType.hevc,
+                    // Fine texture must not be lost before the app has worked on the photo.
+                    AVVideoCompressionPropertiesKey: [AVVideoQualityKey: 1.0]
+                ])
             } else {
                 settings = AVCapturePhotoSettings()
             }

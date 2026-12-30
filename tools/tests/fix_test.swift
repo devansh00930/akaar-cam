@@ -294,6 +294,17 @@ do {
     check(b.fine < a.fine * 1.15 && abs(a.mean - b.mean) < 1.5, "grain stays the same")
 }
 
+// Photo texture and grain at half size, 1:1, before | after
+for (index, file) in files.enumerated() where index == 1 || index == 2 || index == 3 {
+    guard let data = try? Data(contentsOf: file), let before = CIImage(data: data),
+          let done = PhotoGrader.grade(data, table: nil, strength: 1, repair: PhotoRepair(fixer: fixer, haze: hazePart(0.25), enhance: true)), let after = CIImage(data: done) else { continue }
+    let box = CGRect(x: before.extent.midX - 340, y: before.extent.midY - 200, width: 680, height: 460)
+    let left = before.cropped(to: box).transformed(by: CGAffineTransform(translationX: -box.minX, y: -box.minY))
+    let right = after.cropped(to: box).transformed(by: CGAffineTransform(translationX: -box.minX + 686, y: -box.minY))
+    try? CIContext().jpegRepresentation(of: right.composited(over: left), colorSpace: srgb, options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.9])?
+        .write(to: URL(fileURLWithPath: "build/test/person_crop_\(index).jpg"))
+}
+
 // 48 MP must work too
 do {
     let big = CIImage(contentsOf: files[0])!

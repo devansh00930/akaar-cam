@@ -4,8 +4,8 @@ import Foundation
 struct PhotoPlan {
     var lift: Float = 0          // stops
     var squeeze: Float = 1       // contrast of the large areas
-    var detail: Float = 1.16
-    var sharpen: Float = 0.9
+    var detail: Float = 1.05
+    var sharpen: Float = 1
     var black: Float = 0
     var vibrance: Float = 0.2
     /// Large areas of the picture: base = a * stops + b. Two numbers for each point.
@@ -32,12 +32,12 @@ struct PhotoPlan {
 
         // The darkest part of the picture becomes nearly black, but only a grey haze is taken off.
         let floor = PhotoPlan.normal(exp2(part(0.004)))
-        black = min(max(floor - 0.012, 0) * 0.65, 0.035)
+        black = min(max(floor - 0.012, 0) * 0.45, 0.025)
         let colour = light.map { c -> Float in
             let high = max(c.x, c.y, c.z)
             return high > 0.004 ? (high - min(c.x, c.y, c.z)) / high : 0
         }.reduce(0, +) / Float(max(light.count, 1))
-        vibrance = min(max(0.34 - 0.35 * colour, 0.06), 0.26)
+        vibrance = min(max(0.2 - 0.22 * colour, 0.02), 0.15)
 
         // Edge-keeping blur (guided filter), so bright edges get no glow.
         let grid = Grid(stops, width, height)
