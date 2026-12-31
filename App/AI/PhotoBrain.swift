@@ -40,6 +40,7 @@ struct PhotoInsight {
     var subject = PhotoSubject.other
     var faces: [CGRect] = []        // 0...1 from the bottom left corner of the upright photo
     var text: [CGRect] = []
+    var salient: [CGRect] = []      // the important part, for the fast AI detail
     var labels: [String] = []
 }
 
@@ -106,6 +107,15 @@ enum PhotoBrain {
                     best = word.confidence
                     insight.subject = subject
                 }
+            }
+        }
+        // Where the detail is worth the time. A face or a document does not need it.
+        if insight.subject != .document, !insight.faces.contains(where: { $0.width > 0.06 }) {
+            let salient = VNGenerateAttentionBasedSaliencyImageRequest()
+            avoidGraphics(salient)
+            try? handler.perform([salient])
+            if let objects = (salient.results?.first as? VNSaliencyImageObservation)?.salientObjects {
+                insight.salient = objects.map(\.boundingBox).filter { $0.width * $0.height > 0.01 }
             }
         }
         return insight

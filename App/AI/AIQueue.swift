@@ -239,6 +239,7 @@ final class AIQueue: ObservableObject {
                 }
                 Diagnostics.shared.note(String(format: "AI %.1f s, %@: %@ | %@ | %d faces, %d text", Date().timeIntervalSince(began), self.finisher.engineName, result.summary,
                                                result.insight.labels.joined(separator: " "), result.insight.faces.count, result.insight.text.count))
+                Diagnostics.shared.note("AI steps: \(result.steps)")
                 save(result.data, job, result.summary)
             } catch AIError.paused {
                 try? FileManager.default.removeItem(at: marker)

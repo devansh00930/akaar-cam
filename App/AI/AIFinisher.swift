@@ -28,6 +28,7 @@ final class AIFinisher {
         let data: Data
         let summary: String
         let insight: PhotoInsight
+        let steps: String
     }
 
     private let fixer: PhotoFixer
@@ -46,6 +47,8 @@ final class AIFinisher {
     static var step: ((String) -> Void)?
     static let tile = 512
     static let margin = 16      // a multiple of 16, so the tiles fit together without seams
+    /// Fast mode: the detail model runs on this many tiles at most; the rest gets a fast upscale.
+    static let tileLimit = 12
 
     init(fixer: PhotoFixer) { self.fixer = fixer }
 
@@ -84,6 +87,13 @@ final class AIFinisher {
                 isPaused: () -> Bool = { false }, progress: (Double) -> Void = { _ in }) throws -> Result {
         resetUnits()
         return try autoreleasepool {
+            var clock = Date()
+            var timings: [String] = []
+            func lap(_ name: String) {
+                let now = Date()
+                timings.append(String(format: "%@ %.1f", name, now.timeIntervalSince(clock)))
+                clock = now
+            }
             guard let plain = CIImage(data: photo) else { throw AIError.failed }
             let turn = CGImagePropertyOrientation(rawValue: (plain.properties[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 1) ?? .up
 
@@ -92,6 +102,7 @@ final class AIFinisher {
             if isPaused() { throw AIError.paused }
 
             AIFinisher.step?("look")
+            lap("look")
             // 2. Lens spots and haze, on the picture as the sensor saw it.
             var repair = PhotoRepair(fixer: fixer, fix: fix, dehaze: max(fix.dehaze, 0.25))
             // A dark portrait has soft shadows of its own, so there the measuring is more careful.
@@ -105,6 +116,7 @@ final class AIFinisher {
             if isPaused() { throw AIError.paused }
 
             AIFinisher.step?("fix")
+            lap("fix")
             let noise = fixer.noiseLevel(of: plain)
             let exif = plain.properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
             let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.floatValue ?? 0
@@ -118,14 +130,16 @@ final class AIFinisher {
             let hazeBack = giveBack(before: smallBefore, after: smallNow)
             let cube = try toneCube(for: smallNow, insight: insight, stops: hazeBack, strength: table == nil ? insight.subject.tone : 0)
 
-            // 4. Detail, tile by tile. Each tile is blended and coloured at once, so 48 MP fits into memory.
+            // 4. Detail. Only the important tiles run the model; the others get a fast upscale.
             var amount = min(insight.subject.detail + (isNoisy && insight.subject != .document ? 0.15 : 0), 0.85)
             if ProcessInfo.processInfo.thermalState == .critical { amount = 0 }
             if isLarge { amount *= 0.7 }
             AIFinisher.step?("colour")
-            let finished = try makePicture(kept, isLarge: isLarge, model: isNoisy ? "DetailClean" : "DetailSoft", amount: CGFloat(amount),
-                                           insight: insight, cube: cube, isPaused: isPaused, progress: progress)
+            lap("colour")
+            let (finished, usedTiles) = try makePicture(kept, isLarge: isLarge, model: isNoisy ? "DetailClean" : "DetailSoft", amount: CGFloat(amount),
+                                                        insight: insight, cube: cube, isPaused: isPaused, progress: progress)
             AIFinisher.step?("detail")
+            lap("detail \(usedTiles) tiles")
             let picture = CIImage(cgImage: finished)
             if isPaused() { throw AIError.paused }
             guard let data = PhotoGrader.finish(picture, finished: finished, original: photo, properties: plain.properties, table: table, strength: 1,
@@ -133,12 +147,13 @@ final class AIFinisher {
                   !isPaused() else { throw isPaused() ? AIError.paused : AIError.failed }
             context.clearCaches()
             AIFinisher.step?("write")
+            lap("write")
             var words = [insight.subject.rawValue]
             if fixer.lastHaze > 0.03 { words.append("haze removed") }
             if isNoisy { words.append("noise cleaned") }
             let millions = Int((picture.extent.width * picture.extent.height / 1_000_000).rounded())
             words.append("\(millions) MP")
-            return Result(data: data, summary: words.joined(separator: ", "), insight: insight)
+            return Result(data: data, summary: words.joined(separator: ", "), insight: insight, steps: timings.joined(separator: ", "))
         }
     }
 
@@ -188,18 +203,24 @@ final class AIFinisher {
             isHalf = CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_64RGBAHalf
         }
 
-        /// Copies a part. Outside of the picture its edge goes on.
-        func copy(left: Int, top: Int, size w: Int, _ h: Int, to out: UnsafeMutablePointer<SIMD4<Float>>) {
+        /// Copies a part. Outside of the picture its edge goes on. A colour cube can be applied at the same time.
+        func copy(left: Int, top: Int, size w: Int, _ h: Int, to out: UnsafeMutablePointer<SIMD4<Float>>, cube: UnsafePointer<Float>? = nil) {
             DispatchQueue.concurrentPerform(iterations: h) { y in
                 let line = base + min(max(top + y, 0), height - 1) * row, to = out + y * w
                 if isHalf {
                     let from = line.assumingMemoryBound(to: SIMD4<Float16>.self)
-                    for x in 0..<w { to[x] = SIMD4<Float>(from[min(max(left + x, 0), width - 1)]).clamped(lowerBound: .zero, upperBound: .one) }
+                    for x in 0..<w {
+                        var c = SIMD4<Float>(from[min(max(left + x, 0), width - 1)]).clamped(lowerBound: .zero, upperBound: .one)
+                        if let cube { c = AIFinisher.look(up: c, cube); c.clamp(lowerBound: .zero, upperBound: .one) }
+                        to[x] = c
+                    }
                 } else {
                     let from = line.assumingMemoryBound(to: SIMD4<UInt8>.self)
                     for x in 0..<w {
-                        let c = SIMD4<Float>(from[min(max(left + x, 0), width - 1)]) / 255
-                        to[x] = SIMD4(c.z, c.y, c.x, 1)
+                        var c = SIMD4<Float>(from[min(max(left + x, 0), width - 1)]) / 255
+                        c = SIMD4(c.z, c.y, c.x, 1)
+                        if let cube { c = AIFinisher.look(up: c, cube); c.clamp(lowerBound: .zero, upperBound: .one) }
+                        to[x] = c
                     }
                 }
             }
@@ -207,9 +228,10 @@ final class AIFinisher {
     }
 
     /// The photo in twice the size (a large one keeps its size), with the AI's detail and colours.
-    /// Everything after the model is plain arithmetic: Core Image without the graphics chip is much slower.
+    /// Only the important tiles run the model; the others get a fast upscale. Everything after the model is plain arithmetic:
+    /// Core Image without the graphics chip is much slower.
     private func makePicture(_ photo: Stored, isLarge: Bool, model name: String, amount: CGFloat, insight: PhotoInsight, cube: [Float]?,
-                             isPaused: () -> Bool, progress: (Double) -> Void) throws -> CGImage {
+                             isPaused: () -> Bool, progress: (Double) -> Void) throws -> (CGImage, Int) {
         let full = photo.buffer
         var half = full
         if isLarge {
@@ -224,10 +246,14 @@ final class AIFinisher {
         }
         let large = Pixels(full), source = Pixels(half)
         let width = source.width, height = source.height
+        guard width > 0, height > 0 else { throw AIError.failed }
         let t = AIFinisher.tile, p = AIFinisher.margin, step = t - 2 * p, side = t * 2
+        let tileRows = (height + step - 1) / step, tileCols = (width + step - 1) / step
         let row = width * 2 * 4
-        let mask = amount > 0 ? self.mask(insight, amount: Float(amount), width: width, height: height) : nil
-        guard width > 0, height > 0, let pixels = malloc(row * height * 2) else { throw AIError.failed }
+        let plan = amount > 0 ? self.makePlan(insight, amount: Float(amount), width: width, height: height,
+                                              cols: tileCols, rows: tileRows, step: step) : TilePlan(mask: nil, need: [], count: 0)
+        let mask = plan.mask
+        guard let pixels = malloc(row * height * 2) else { throw AIError.failed }
         let result = Data(bytesNoCopy: pixels, count: row * height * 2, deallocator: .free)     // frees the pixels in every case
         let picture = pixels.assumingMemoryBound(to: SIMD4<UInt8>.self)
         let small = UnsafeMutablePointer<SIMD4<Float>>.allocate(capacity: t * t), base = UnsafeMutablePointer<SIMD4<Float>>.allocate(capacity: side * side)
@@ -238,13 +264,25 @@ final class AIFinisher {
         var made: CVPixelBuffer?
         CVPixelBufferCreate(nil, t, t, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [String: Any]()] as CFDictionary, &made)
         guard let input = made else { throw AIError.failed }
-        for top in stride(from: 0, to: height, by: step) {
-            for left in stride(from: 0, to: width, by: step) {
+        // A normal photo with an AI colour cube is coloured once on the small copy: 4x fewer lookups than on 48 MP.
+        let preTone = !isLarge && cube != nil
+        let applyCube = isLarge && cube != nil
+        var used = 0
+        for r in 0..<tileRows {
+            let top = r * step
+            for c in 0..<tileCols {
+                let left = c * step
                 if isPaused() { throw AIError.paused }
-                progress((Double(top / step) + Double(left) / Double(width)) / Double((height + step - 1) / step) * 0.9 + 0.05)
+                progress((Double(r) + Double(left) / Double(width)) / Double(tileRows) * 0.9 + 0.05)
                 try autoreleasepool {
                     let columns = min(step, width - left), rows = min(step, height - top)
-                    source.copy(left: left - p, top: top - p, size: t, t, to: small)
+                    if preTone, let cube {
+                        cube.withUnsafeBufferPointer { colours in
+                            source.copy(left: left - p, top: top - p, size: t, t, to: small, cube: colours.baseAddress)
+                        }
+                    } else {
+                        source.copy(left: left - p, top: top - p, size: t, t, to: small)
+                    }
                     if isLarge {
                         large.copy(left: 2 * (left - p), top: 2 * (top - p), size: side, side, to: base)
                     } else {
@@ -254,8 +292,10 @@ final class AIFinisher {
                             throw AIError.failed
                         }
                     }
+                    let useModel = !plan.need.isEmpty && plan.need[r * tileCols + c] && mask != nil
                     var detail: CVPixelBuffer?
-                    if mask != nil {
+                    if useModel {
+                        used += 1
                         CVPixelBufferLockBaseAddress(input, [])
                         let to = CVPixelBufferGetBaseAddress(input)!, toRow = CVPixelBufferGetBytesPerRow(input)
                         for y in 0..<t {
@@ -274,22 +314,50 @@ final class AIFinisher {
                     }
                     defer { if let detail { CVPixelBufferUnlockBaseAddress(detail, .readOnly) } }
                     let seen = detail.flatMap { CVPixelBufferGetBaseAddress($0) }, seenRow = detail.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
-                    (cube ?? []).withUnsafeBufferPointer { colours in
-                        DispatchQueue.concurrentPerform(iterations: rows * 2) { y in
-                            let from = base + (y + 2 * p) * side + 2 * p, to = picture + (top * 2 + y) * width * 2 + left * 2
-                            let line = seen.map { ($0 + (y + 2 * p) * seenRow).assumingMemoryBound(to: SIMD4<UInt8>.self) + 2 * p }
-                            for x in 0..<(columns * 2) {
-                                var c = from[x]
-                                if let line, let mask {
-                                    let d = SIMD4<Float>(line[x]) / 255
-                                    c += (SIMD4(d.z, d.y, d.x, 1) - c) * mask.at(left * 2 + x, top * 2 + y)
+                    if useModel, let mask, let seen {
+                        mask.values.withUnsafeBufferPointer { points in
+                            guard let m = points.baseAddress else { return }
+                            let draw: (UnsafePointer<Float>?) -> Void = { table in
+                                DispatchQueue.concurrentPerform(iterations: rows * 2) { y in
+                                    let from = base + (y + 2 * p) * side + 2 * p, to = picture + (top * 2 + y) * width * 2 + left * 2
+                                    let line = (seen + (y + 2 * p) * seenRow).assumingMemoryBound(to: SIMD4<UInt8>.self) + 2 * p
+                                    for x in 0..<(columns * 2) {
+                                        var c = from[x]
+                                        let d = SIMD4<Float>(line[x]) / 255
+                                        c += (SIMD4(d.z, d.y, d.x, 1) - c) * mask.at(left * 2 + x, top * 2 + y, m)
+                                        c.clamp(lowerBound: .zero, upperBound: .one)
+                                        if let table {
+                                            c = AIFinisher.look(up: c, table)
+                                            c.clamp(lowerBound: .zero, upperBound: .one)
+                                        }
+                                        c = c * 255 + 0.5
+                                        to[x] = SIMD4(UInt8(c.x), UInt8(c.y), UInt8(c.z), 255)
+                                    }
                                 }
-                                c.clamp(lowerBound: .zero, upperBound: .one)
-                                // An empty list has an address too, so cube itself is asked.
-                                if cube != nil, let table = colours.baseAddress { c = AIFinisher.look(up: c, table) }
-                                c = c * 255 + 0.5
-                                to[x] = SIMD4(UInt8(c.x), UInt8(c.y), UInt8(c.z), 255)
                             }
+                            if applyCube, let cube {
+                                cube.withUnsafeBufferPointer { colours in draw(colours.baseAddress) }
+                            } else {
+                                draw(nil)
+                            }
+                        }
+                    } else {
+                        let draw: (UnsafePointer<Float>?) -> Void = { table in
+                            DispatchQueue.concurrentPerform(iterations: rows * 2) { y in
+                                let from = base + (y + 2 * p) * side + 2 * p, to = picture + (top * 2 + y) * width * 2 + left * 2
+                                for x in 0..<(columns * 2) {
+                                    var c = from[x]
+                                    c.clamp(lowerBound: .zero, upperBound: .one)
+                                    if let table { c = AIFinisher.look(up: c, table) }
+                                    c = c * 255 + 0.5
+                                    to[x] = SIMD4(UInt8(c.x), UInt8(c.y), UInt8(c.z), 255)
+                                }
+                            }
+                        }
+                        if applyCube, let cube {
+                            cube.withUnsafeBufferPointer { colours in draw(colours.baseAddress) }
+                        } else {
+                            draw(nil)
                         }
                     }
                 }
@@ -299,7 +367,7 @@ final class AIFinisher {
               let image = CGImage(width: width * 2, height: height * 2, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row, space: space,
                                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: provider, decode: nil,
                                   shouldInterpolate: true, intent: .defaultIntent) else { throw AIError.failed }
-        return image
+        return (image, used)
     }
 
     /// One colour through the finished cube, between its points.
@@ -321,20 +389,59 @@ final class AIFinisher {
     private struct Mask {
         let values: [Float], width: Int, height: Int, stepX: Float, stepY: Float
 
-        @inline(__always) func at(_ x: Int, _ y: Int) -> Float {
+        @inline(__always) func at(_ x: Int, _ y: Int, _ p: UnsafePointer<Float>) -> Float {
             let u = min(max((Float(x) + 0.5) * stepX - 0.5, 0), Float(width - 1)), v = min(max((Float(y) + 0.5) * stepY - 0.5, 0), Float(height - 1))
             let i = min(Int(u), width - 2), j = min(Int(v), height - 2), fx = u - Float(i), fy = v - Float(j)
-            return values.withUnsafeBufferPointer { p in
-                let k = j * width + i
-                let top = p[k] + (p[k + 1] - p[k]) * fx, low = p[k + width] + (p[k + width + 1] - p[k + width]) * fx
-                return top + (low - top) * fy
-            }
+            let k = j * width + i
+            let top = p[k] + (p[k + 1] - p[k]) * fx, low = p[k + width] + (p[k + width + 1] - p[k + width]) * fx
+            return top + (low - top) * fy
         }
     }
 
-    /// Text is left out, faces get a little less.
-    private func mask(_ insight: PhotoInsight, amount: Float, width: Int, height: Int) -> Mask {
+    private struct TilePlan {
+        let mask: Mask?
+        let need: [Bool]      // rows * cols, true where the detail model should run
+        let count: Int
+    }
+
+    /// Picks the few important tiles (faces, main subject, middle), leaves text out and fades the detail out at their edge.
+    private func makePlan(_ insight: PhotoInsight, amount: Float, width: Int, height: Int, cols: Int, rows: Int, step: Int) -> TilePlan {
+        let total = cols * rows
+        guard total > 0, amount > 0 else { return TilePlan(mask: nil, need: [], count: 0) }
         let w = 512, h = max(16, 512 * height / width)
+        var selected = [Bool](repeating: false, count: total)
+        if total <= AIFinisher.tileLimit {
+            for i in 0..<total { selected[i] = true }
+        } else {
+            var boxes: [(CGRect, Float)] = []
+            for face in insight.faces { boxes.append((face, 12)) }
+            for box in insight.salient.prefix(3) { boxes.append((box, 6)) }
+            var scores = [Float](repeating: 0, count: total)
+            for r in 0..<rows {
+                let top = r * step, ch = min(step, height - top)
+                for c in 0..<cols {
+                    let left = c * step, cw = min(step, width - left)
+                    let rect = CGRect(x: CGFloat(left), y: CGFloat(top), width: CGFloat(cw), height: CGFloat(ch))
+                    var score: Float = 0
+                    for (box, weight) in boxes {
+                        let growX = box.width * CGFloat(width) * 0.08, growY = box.height * CGFloat(height) * 0.08
+                        let b = CGRect(x: box.minX * CGFloat(width) - growX, y: (1 - box.maxY) * CGFloat(height) - growY,
+                                       width: box.width * CGFloat(width) + 2 * growX, height: box.height * CGFloat(height) + 2 * growY)
+                        let hit = rect.intersection(b)
+                        if !hit.isNull, !hit.isEmpty {
+                            let part = (hit.width * hit.height) / max(b.width * b.height, 1)
+                            score += weight * (0.4 + 0.6 * Float(part))
+                        }
+                    }
+                    let dx = (CGFloat(left) + CGFloat(cw) / 2) / CGFloat(width) - 0.5
+                    let dy = (CGFloat(top) + CGFloat(ch) / 2) / CGFloat(height) - 0.5
+                    score += max(0, 1.5 - 3 * Float(hypot(dx, dy)))
+                    scores[r * cols + c] = score
+                }
+            }
+            let order = (0..<total).sorted { scores[$0] > scores[$1] }
+            for i in order.prefix(AIFinisher.tileLimit) { selected[i] = true }
+        }
         var values = [Float](repeating: amount, count: w * h)
         func fill(_ box: CGRect, grow: Int, _ value: Float) {
             // Vision counts from the bottom.
@@ -345,17 +452,68 @@ final class AIFinisher {
         }
         for face in insight.faces { fill(face, grow: 3, min(amount, 0.5)) }
         for text in insight.text { fill(text, grow: 4, 0) }
-        for _ in 0..<2 {        // soft edges
-            let old = values
+        for _ in 0..<2 { soft(&values, w, h) }        // soft edges
+        if total > AIFinisher.tileLimit {
+            var keep = [Float](repeating: 0, count: w * h)
+            var inside = [Bool](repeating: false, count: w * h)
             for y in 0..<h {
+                let sy = (Float(y) + 0.5) * Float(height) / Float(h)
+                let r = min(Int(sy) / step, rows - 1)
                 for x in 0..<w {
-                    var sum: Float = 0
-                    for dy in -1...1 { for dx in -1...1 { sum += old[min(max(y + dy, 0), h - 1) * w + min(max(x + dx, 0), w - 1)] } }
-                    values[y * w + x] = sum / 9
+                    let sx = (Float(x) + 0.5) * Float(width) / Float(w)
+                    let c = min(Int(sx) / step, cols - 1)
+                    if selected[r * cols + c] { keep[y * w + x] = 1; inside[y * w + x] = true }
                 }
             }
+            for _ in 0..<4 { soft(&keep, w, h) }
+            for i in keep.indices where !inside[i] { keep[i] = 0 }
+            // Bring the smallest edge value to zero, so the detail fades out without a line.
+            var edge: Float = 1
+            for y in 0..<h {
+                for x in 0..<w where keep[y * w + x] > 0 {
+                    let here = keep[y * w + x]
+                    if x == 0 || x == w - 1 || y == 0 || y == h - 1 { edge = min(edge, here) }
+                    else if keep[y * w + x - 1] == 0 || keep[y * w + x + 1] == 0 || keep[(y - 1) * w + x] == 0 || keep[(y + 1) * w + x] == 0 {
+                        edge = min(edge, here)
+                    }
+                }
+            }
+            if edge < 0.98 {
+                let span = max(1 - edge, 0.0001)
+                for i in keep.indices { keep[i] = keep[i] > 0 ? max(0, (keep[i] - edge) / span) : 0 }
+            }
+            for i in values.indices { values[i] *= keep[i] }
         }
-        return Mask(values: values, width: w, height: h, stepX: Float(w) / Float(width * 2), stepY: Float(h) / Float(height * 2))
+        var need = [Bool](repeating: false, count: total)
+        var count = 0
+        for r in 0..<rows {
+            let top = r * step, ch = min(step, height - top)
+            let y0 = max(0, Int(Float(top) * Float(h) / Float(height)))
+            let y1 = min(h, max(y0 + 1, Int(Float(top + ch) * Float(h) / Float(height))))
+            for c in 0..<cols {
+                let left = c * step, cw = min(step, width - left)
+                let x0 = max(0, Int(Float(left) * Float(w) / Float(width)))
+                let x1 = min(w, max(x0 + 1, Int(Float(left + cw) * Float(w) / Float(width))))
+                var most: Float = 0
+                for y in y0..<y1 { for x in x0..<x1 { most = max(most, values[y * w + x]) } }
+                if most > 0.005 { need[r * cols + c] = true; count += 1 }
+            }
+        }
+        if count == 0 { return TilePlan(mask: nil, need: need, count: 0) }
+        return TilePlan(mask: Mask(values: values, width: w, height: h, stepX: Float(w) / Float(width * 2), stepY: Float(h) / Float(height * 2)),
+                        need: need, count: count)
+    }
+
+    /// Softens the grid in place with a 3x3 box, edges repeat.
+    private func soft(_ values: inout [Float], _ w: Int, _ h: Int) {
+        let old = values
+        for y in 0..<h {
+            for x in 0..<w {
+                var sum: Float = 0
+                for dy in -1...1 { for dx in -1...1 { sum += old[min(max(y + dy, 0), h - 1) * w + min(max(x + dx, 0), w - 1)] } }
+                values[y * w + x] = sum / 9
+            }
+        }
     }
 
     // MARK: Light and colour
