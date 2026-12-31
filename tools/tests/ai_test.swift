@@ -101,6 +101,34 @@ if let image = CIImage(contentsOf: URL(fileURLWithPath: "build/samples/1.jpg")) 
     }
 }
 
+// Direct sun: a bright sky over a dark wall. The sky must get deeper and the shadows must stay open.
+do {
+    let sunCanvas = CGContext(data: nil, width: 1200, height: 900, bitsPerComponent: 8, bytesPerRow: 0, space: p3,
+                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    let sky = CGColor(colorSpace: p3, components: [0.74, 0.80, 0.84, 1] as [CGFloat])!
+    let wall = CGColor(colorSpace: p3, components: [0.08, 0.07, 0.07, 1] as [CGFloat])!
+    let brick = CGColor(colorSpace: p3, components: [0.14, 0.13, 0.12, 1] as [CGFloat])!
+    sunCanvas.setFillColor(sky); sunCanvas.fill(CGRect(x: 0, y: 360, width: 1200, height: 540))
+    sunCanvas.setFillColor(wall); sunCanvas.fill(CGRect(x: 0, y: 0, width: 1200, height: 360))
+    for i in stride(from: 0, to: 1200, by: 80) {
+        sunCanvas.setFillColor(brick); sunCanvas.fill(CGRect(x: i, y: 160, width: 40, height: 20))
+    }
+    sunCanvas.setFillColor(CGColor(colorSpace: p3, components: [1, 1, 1, 1] as [CGFloat])!)
+    sunCanvas.fillEllipse(in: CGRect(x: 240, y: 690, width: 120, height: 120))
+    let sunPhoto = CIImage(cgImage: sunCanvas.makeImage()!)
+    let result = try finisher.finish(jpeg(sunPhoto), fix: LensFix(), table: nil, effects: PhotoEffects())
+    let after = CIImage(data: result.data, options: [.applyOrientationProperty: true])!
+    let skyBefore = average(sunPhoto, CGRect(x: 600, y: 600, width: 400, height: 200))
+    let skyAfter = average(after, CGRect(x: 1200, y: 1200, width: 800, height: 400))
+    let wallBefore = average(sunPhoto, CGRect(x: 600, y: 60, width: 400, height: 200))
+    let wallAfter = average(after, CGRect(x: 1200, y: 120, width: 800, height: 400))
+    print("AI TEST sun:", result.summary, "| sky", skyBefore, skyAfter, "| wall", wallBefore, wallAfter)
+    if !result.summary.contains("sun") { fail("the sun was not found") }
+    if skyAfter.y > skyBefore.y * 0.92 { fail("the sky was not held back") }
+    if wallAfter.y < wallBefore.y * 0.75 { fail("the shadows got darkened") }
+    sheet(moved(sunPhoto), after, "ai_7")
+}
+
 // Text keeps its letters: the AI must leave it alone. And a grey ramp must have no seams between tiles.
 let canvas = CGContext(data: nil, width: 1200, height: 900, bitsPerComponent: 8, bytesPerRow: 0, space: p3, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
 for x in 0..<1200 { canvas.setFillColor(gray: 0.2 + 0.6 * CGFloat(x) / 1200, alpha: 1); canvas.fill(CGRect(x: x, y: 0, width: 1, height: 900)) }

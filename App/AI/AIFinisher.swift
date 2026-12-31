@@ -127,8 +127,12 @@ final class AIFinisher {
             guard let smallBefore = smallCopy(plain.oriented(turn)), let smallNow = smallCopy(photoNow) else { throw AIError.failed }
             fixer.clearCaches()
             context.clearCaches()
-            let hazeBack = giveBack(before: smallBefore, after: smallNow)
-            let cube = try toneCube(for: smallNow, insight: insight, stops: hazeBack, strength: table == nil ? insight.subject.tone : 0)
+            // Direct sun: hard light with a bright sky and deep shadows. Like HDR+ we darken the bright areas,
+            // keep the shadows open and hold the colour, instead of giving back all the light and washing it out.
+            let sun = backlight(smallBefore)
+            let hazeBack = giveBack(before: smallBefore, after: smallNow) * (1 - 0.6 * sun)
+            let cube = try toneCube(for: smallNow, insight: insight, stops: hazeBack, strength: table == nil ? insight.subject.tone : 0, sun: sun)
+            let local = sun > 0.03 ? localTone(smallNow, sun: sun) : nil
 
             // 4. Detail. Only the important tiles run the model; the others get a fast upscale.
             var amount = min(insight.subject.detail + (isNoisy && insight.subject != .document ? 0.15 : 0), 0.85)
@@ -137,7 +141,7 @@ final class AIFinisher {
             AIFinisher.step?("colour")
             lap("colour")
             let (finished, usedTiles) = try makePicture(kept, isLarge: isLarge, model: isNoisy ? "DetailClean" : "DetailSoft", amount: CGFloat(amount),
-                                                        insight: insight, cube: cube, isPaused: isPaused, progress: progress)
+                                                        insight: insight, cube: cube, local: local, isPaused: isPaused, progress: progress)
             AIFinisher.step?("detail")
             lap("detail \(usedTiles) tiles")
             let picture = CIImage(cgImage: finished)
@@ -150,6 +154,7 @@ final class AIFinisher {
             lap("write")
             var words = [insight.subject.rawValue]
             if fixer.lastHaze > 0.03 { words.append("haze removed") }
+            if sun > 0.3 { words.append("sun light") }
             if isNoisy { words.append("noise cleaned") }
             let millions = Int((picture.extent.width * picture.extent.height / 1_000_000).rounded())
             words.append("\(millions) MP")
@@ -231,7 +236,7 @@ final class AIFinisher {
     /// Only the important tiles run the model; the others get a fast upscale. Everything after the model is plain arithmetic:
     /// Core Image without the graphics chip is much slower.
     private func makePicture(_ photo: Stored, isLarge: Bool, model name: String, amount: CGFloat, insight: PhotoInsight, cube: [Float]?,
-                             isPaused: () -> Bool, progress: (Double) -> Void) throws -> (CGImage, Int) {
+                             local: LocalTone?, isPaused: () -> Bool, progress: (Double) -> Void) throws -> (CGImage, Int) {
         let full = photo.buffer
         var half = full
         if isLarge {
@@ -317,10 +322,11 @@ final class AIFinisher {
                     if useModel, let mask, let seen {
                         mask.values.withUnsafeBufferPointer { points in
                             guard let m = points.baseAddress else { return }
-                            let draw: (UnsafePointer<Float>?) -> Void = { table in
+                            let draw: (UnsafePointer<Float>?, LocalTone?, UnsafePointer<Float>?) -> Void = { table, tone, gains in
                                 DispatchQueue.concurrentPerform(iterations: rows * 2) { y in
                                     let from = base + (y + 2 * p) * side + 2 * p, to = picture + (top * 2 + y) * width * 2 + left * 2
                                     let line = (seen + (y + 2 * p) * seenRow).assumingMemoryBound(to: SIMD4<UInt8>.self) + 2 * p
+                                    let v = (Float(top * 2 + y) + 0.5) / Float(height * 2)
                                     for x in 0..<(columns * 2) {
                                         var c = from[x]
                                         let d = SIMD4<Float>(line[x]) / 255
@@ -330,35 +336,42 @@ final class AIFinisher {
                                             c = AIFinisher.look(up: c, table)
                                             c.clamp(lowerBound: .zero, upperBound: .one)
                                         }
+                                        if let tone, let gains {
+                                            let g = tone.gain((Float(left * 2 + x) + 0.5) / Float(width * 2), v, gains)
+                                            let level = min(max((0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z) * 255 + 0.5, 0), 255)
+                                            let h = tone.high[Int(level)]
+                                            c = SIMD4(c.x * g * h, c.y * g * h, c.z * g * h, 1)
+                                            c.clamp(lowerBound: .zero, upperBound: .one)
+                                        }
                                         c = c * 255 + 0.5
                                         to[x] = SIMD4(UInt8(c.x), UInt8(c.y), UInt8(c.z), 255)
                                     }
                                 }
                             }
-                            if applyCube, let cube {
-                                cube.withUnsafeBufferPointer { colours in draw(colours.baseAddress) }
-                            } else {
-                                draw(nil)
-                            }
+                            AIFinisher.paint(draw, cube: cube, applyCube: applyCube, local: local)
                         }
                     } else {
-                        let draw: (UnsafePointer<Float>?) -> Void = { table in
+                        let draw: (UnsafePointer<Float>?, LocalTone?, UnsafePointer<Float>?) -> Void = { table, tone, gains in
                             DispatchQueue.concurrentPerform(iterations: rows * 2) { y in
                                 let from = base + (y + 2 * p) * side + 2 * p, to = picture + (top * 2 + y) * width * 2 + left * 2
+                                let v = (Float(top * 2 + y) + 0.5) / Float(height * 2)
                                 for x in 0..<(columns * 2) {
                                     var c = from[x]
                                     c.clamp(lowerBound: .zero, upperBound: .one)
                                     if let table { c = AIFinisher.look(up: c, table) }
+                                    if let tone, let gains {
+                                        let g = tone.gain((Float(left * 2 + x) + 0.5) / Float(width * 2), v, gains)
+                                        let level = min(max((0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z) * 255 + 0.5, 0), 255)
+                                        let h = tone.high[Int(level)]
+                                        c = SIMD4(c.x * g * h, c.y * g * h, c.z * g * h, 1)
+                                    }
+                                    c.clamp(lowerBound: .zero, upperBound: .one)
                                     c = c * 255 + 0.5
                                     to[x] = SIMD4(UInt8(c.x), UInt8(c.y), UInt8(c.z), 255)
                                 }
                             }
                         }
-                        if applyCube, let cube {
-                            cube.withUnsafeBufferPointer { colours in draw(colours.baseAddress) }
-                        } else {
-                            draw(nil)
-                        }
+                        AIFinisher.paint(draw, cube: cube, applyCube: applyCube, local: local)
                     }
                 }
             }
@@ -368,6 +381,23 @@ final class AIFinisher {
                                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: provider, decode: nil,
                                   shouldInterpolate: true, intent: .defaultIntent) else { throw AIError.failed }
         return (image, used)
+    }
+
+    private static func paint(_ draw: (UnsafePointer<Float>?, LocalTone?, UnsafePointer<Float>?) -> Void,
+                              cube: [Float]?, applyCube: Bool, local: LocalTone?) {
+        if applyCube, let cube {
+            cube.withUnsafeBufferPointer { colours in
+                if let local {
+                    local.values.withUnsafeBufferPointer { gains in draw(colours.baseAddress, local, gains.baseAddress) }
+                } else {
+                    draw(colours.baseAddress, nil, nil)
+                }
+            }
+        } else if let local {
+            local.values.withUnsafeBufferPointer { gains in draw(nil, local, gains.baseAddress) }
+        } else {
+            draw(nil, nil, nil)
+        }
     }
 
     /// One colour through the finished cube, between its points.
@@ -547,10 +577,95 @@ final class AIFinisher {
     }
 
     private static func brighter(_ c: SIMD3<Float>, _ stops: Float) -> SIMD3<Float> {
-        guard stops > 0.01 else { return c }
+        guard abs(stops) > 0.01 else { return c }
         let gain = exp2(stops)
         return SIMD3(min(PhotoPlan.normal(PhotoPlan.light(c.x) * gain), 1), min(PhotoPlan.normal(PhotoPlan.light(c.y) * gain), 1),
                      min(PhotoPlan.normal(PhotoPlan.light(c.z) * gain), 1))
+    }
+
+    /// How much the light is like standing in front of the sun: a bright sky with deep shadows in the same picture.
+    private func backlight(_ image: CIImage) -> Float {
+        let pixels = smallPixels(image, 96)
+        guard !pixels.isEmpty else { return 0 }
+        var bright = 0, dark = 0, clipped = 0
+        for c in pixels {
+            let level = (c * AIFinisher.weights).sum()
+            if level > 0.78 { bright += 1 }
+            if level < 0.12 { dark += 1 }
+            if level > 0.92 { clipped += 1 }
+        }
+        func smooth(_ x: Float, _ a: Float, _ b: Float) -> Float {
+            let t = min(max((x - a) / (b - a), 0), 1)
+            return t * t * (3 - 2 * t)
+        }
+        let n = Float(pixels.count)
+        let b = Float(bright) / n, d = Float(dark) / n, h = Float(clipped) / n
+        return smooth(b, 0.16, 0.32) * smooth(d, 0.12, 0.26) * (0.55 + 0.45 * smooth(h, 0.001, 0.015))
+    }
+
+    /// A small map of how much each place is darkened or opened up, like the local tone mapping of HDR+.
+    /// The bright sky and the glare go down, the deep shadows open a little, the local contrast stays.
+    private struct LocalTone {
+        let values: [Float]      // display gain for the shadows, rows from the top
+        let high: [Float]        // display gain for the bright parts, by their own brightness (keeps the white of the sun)
+        let cols: Int, rows: Int
+
+        @inline(__always) func gain(_ u: Float, _ v: Float, _ p: UnsafePointer<Float>) -> Float {
+            let fx = min(max(u, 0), 1) * Float(cols - 1), fy = min(max(v, 0), 1) * Float(rows - 1)
+            let x = min(Int(fx), cols - 2), y = min(Int(fy), rows - 2)
+            let tx = fx - Float(x), ty = fy - Float(y), k = y * cols + x
+            let top = p[k] + (p[k + 1] - p[k]) * tx, low = p[k + cols] + (p[k + cols + 1] - p[k + cols]) * tx
+            return top + (low - top) * ty
+        }
+    }
+
+    private func localTone(_ image: CIImage, sun: Float) -> LocalTone? {
+        let e = image.extent
+        guard e.width > 16, e.height > 16 else { return nil }
+        let cols = 64
+        let rows = max(2, min(64, Int((Float(cols) * Float(e.height / e.width)).rounded())))
+        let moved = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)).clampedToExtent()
+            .applyingGaussianBlur(sigma: Double(max(e.width, e.height)) / Double(cols) * 0.5)
+            .transformed(by: CGAffineTransform(scaleX: CGFloat(cols) / e.width, y: CGFloat(rows) / e.height))
+        var raw = [SIMD4<Float>](repeating: .zero, count: cols * rows)
+        raw.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
+            context.render(moved, toBitmap: base, rowBytes: cols * 16, bounds: CGRect(x: 0, y: 0, width: cols, height: rows),
+                           format: .RGBAf, colorSpace: space)
+        }
+        let levels = raw.map { v -> Float in
+            min(max(0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z, 0), 1)
+        }
+        // Edge-keeping blur (guided filter), so the map follows the edge between sky and wall and makes no light line.
+        let radius = 4, eps: Float = 0.008
+        let grid = Grid(levels, cols, rows)
+        let mean = grid.boxed(radius)
+        let square = Grid(levels.map { $0 * $0 }, cols, rows).boxed(radius)
+        var slope = levels, offset = levels
+        for i in levels.indices {
+            let change = max(square.values[i] - mean.values[i] * mean.values[i], 0)
+            slope[i] = change / (change + eps)
+            offset[i] = mean.values[i] * (1 - slope[i])
+        }
+        let softA = Grid(slope, cols, rows).boxed(radius)
+        let softB = Grid(offset, cols, rows).boxed(radius)
+        let base = (0..<levels.count).map { softA.values[$0] * levels[$0] + softB.values[$0] }
+        func smooth(_ x: Float, _ a: Float, _ b: Float) -> Float {
+            let t = min(max((x - a) / (b - a), 0), 1)
+            return t * t * (3 - 2 * t)
+        }
+        // The shadows open from the small map. The bright parts go down by their own light, so no line shows
+        // at the edge of the sky. The sun itself stays white.
+        let values = base.map { level -> Float in
+            let deep = 0.5 * (1 - smooth(level, 0.12, 0.35))
+            return pow(2, sun * deep / 2.2)
+        }
+        let high = (0..<256).map { i -> Float in
+            let level = Float(i) / 255
+            let stops = -1.1 * smooth(level, 0.42, 0.78) * (1 - smooth(level, 0.90, 1.0))
+            return pow(2, sun * stops / 2.2)
+        }
+        return LocalTone(values: values, high: high, cols: cols, rows: rows)
     }
 
     /// The model looks at a small picture and says how to mix the three tables.
@@ -594,9 +709,9 @@ final class AIFinisher {
         return low + (high - low) * f.z
     }
 
-    private func toneCube(for photo: CIImage, insight: PhotoInsight, stops: Float, strength: Float) throws -> [Float]? {
+    private func toneCube(for photo: CIImage, insight: PhotoInsight, stops: Float, strength: Float, sun: Float) throws -> [Float]? {
         let size = 33 * 33 * 33
-        guard strength > 0 || stops > 0.01 else { return nil }
+        guard strength > 0 || stops > 0.01 || sun > 0.02 else { return nil }
         let small = smallPixels(photo, 256).map { AIFinisher.brighter($0, stops) }
         var table: [SIMD3<Float>] = []
         if strength > 0, tables.count == size * 9 {
@@ -648,9 +763,10 @@ final class AIFinisher {
                     let start = SIMD3<Float>(Float(r), Float(g), Float(b)) / Float(n - 1)
                     let input = AIFinisher.brighter(start, stops)
                     var c = toned(input)
-                    // Shadows may get deeper, but they stay open.
+                    // Shadows may get deeper, but they stay open. In hard sun they may go deeper, like deep blacks in HDR+.
                     let was = (input * AIFinisher.weights).sum(), now = max((c * AIFinisher.weights).sum(), 0.0001)
-                    let open = min(max(1 - was / 0.45, 0), 1), least = was * (insight.faces.isEmpty ? 0.8 : 0.92)
+                    let open = min(max(1 - was / 0.45, 0), 1)
+                    let least = was * (insight.faces.isEmpty ? 0.8 + 0.12 * sun : 0.92)
                     if now < least {
                         // Towards the old colour, so a dark blue does not start to glow.
                         let part = open * min((least - now) / least * 3, 1)
@@ -661,6 +777,13 @@ final class AIFinisher {
                     // White stays white, the correction is for skin and everything of that brightness.
                     let part = 1 - level * level * level
                     c *= SIMD3<Float>.one + (tint - SIMD3<Float>.one) * part
+                    if sun > 0.02 {
+                        // Hard light: the light comes down a little and the colours stay strong. The local map does the rest.
+                        c = AIFinisher.brighter(c, -0.42 * sun)
+                        let level = max((c * AIFinisher.weights).sum(), 0.001)
+                        c = SIMD3(level + (c.x - level) * (1 + 0.28 * sun), level + (c.y - level) * (1 + 0.28 * sun),
+                                  level + (c.z - level) * (1 + 0.28 * sun))
+                    }
                     c = pointwiseMin(pointwiseMax(c, .zero), .one)
                     values += [c.x, c.y, c.z, 1]
                 }
