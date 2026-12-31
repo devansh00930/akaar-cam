@@ -23,15 +23,15 @@ enum PhotoSubject: String {
         }
     }
 
-    /// How much of the AI's detail is used. It never writes over text, there it would make up letters.
+    /// How much of the AI's detail is used. More than this looks painted. It never writes over text, there it would make up letters.
     var detail: Float {
         switch self {
-        case .person: return 0.55
-        case .plant: return 0.75
-        case .food: return 0.65
-        case .landscape: return 0.7
+        case .person: return 0.4
+        case .plant: return 0.5
+        case .food: return 0.45
+        case .landscape: return 0.4
         case .document: return 0
-        case .other: return 0.6
+        case .other: return 0.42
         }
     }
 }

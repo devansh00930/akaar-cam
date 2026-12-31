@@ -153,6 +153,7 @@ final class AIFinisher {
             if isNoisy { words.append("noise cleaned") }
             let millions = Int((picture.extent.width * picture.extent.height / 1_000_000).rounded())
             words.append("\(millions) MP")
+            if effects.stop > 0 { words.append("portrait") }
             return Result(data: data, summary: words.joined(separator: ", "), insight: insight, steps: timings.joined(separator: ", "))
         }
     }
@@ -656,6 +657,7 @@ final class AIFinisher {
                         let part = open * min((least - now) / least * 3, 1)
                         c += (input * (least / max(was, 0.0001)) - c) * part
                     }
+                    if !table.isEmpty { c = AIFinisher.natural(c, from: input) }
                     let level = max((c * AIFinisher.weights).sum(), 0.001)
                     if gamma < 1 { c *= pow(level, gamma - 1) }
                     // White stays white, the correction is for skin and everything of that brightness.
@@ -667,5 +669,24 @@ final class AIFinisher {
             }
         }
         return values
+    }
+
+    /// Keeps the colour model from overdoing it. Measured next to the iPhone's own photos: it made white grey, the sky pale,
+    /// colours a third stronger and dark places purple.
+    static func natural(_ made: SIMD3<Float>, from input: SIMD3<Float>) -> SIMD3<Float> {
+        func smooth(_ a: Float, _ b: Float, _ x: Float) -> Float {
+            let t = min(max((x - a) / (b - a), 0), 1)
+            return t * t * (3 - 2 * t)
+        }
+        let was = (input * weights).sum(), now = (made * weights).sum()
+        var light = now + (min(now, was) - now) * smooth(0.28, 0.6, was) * 0.8       // bright places do not get brighter
+        light += (max(was, light) - light) * smooth(0.85, 0.98, was)                 // white stays white
+        let own = input - SIMD3(repeating: was)
+        var colour = made - SIMD3(repeating: now)
+        colour += (own - colour) * (1 - smooth(0.08, 0.32, was))                     // dark places keep their own colour
+        let before = (own * own).sum().squareRoot(), after = (colour * colour).sum().squareRoot()
+        let limit = before * 1.1 + 0.004
+        if after > limit { colour *= (limit + (after - limit) * 0.35) / after }
+        return SIMD3(repeating: light) + colour
     }
 }

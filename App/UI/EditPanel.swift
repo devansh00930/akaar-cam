@@ -12,7 +12,7 @@ struct EditPanel: View {
                     .foregroundStyle(engine.edits.isEmpty ? Color.white.opacity(0.35) : Color.yellow)
                     .disabled(engine.edits.isEmpty)
                 Spacer()
-                if engine.mode != .photo {
+                if !engine.mode.isStill {
                     Text("Save in video").foregroundStyle(.white.opacity(0.8))
                     Toggle("Save in video", isOn: $engine.saveLUTInVideo)
                         .labelsHidden()

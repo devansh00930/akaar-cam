@@ -30,11 +30,13 @@ struct LUTPanel: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    if engine.mode == .photo {
-                        chip(name: "None", image: thumbnails["none"], selected: engine.selectedLook == nil && !engine.photoLog) {
+                    if engine.mode.isStill {
+                        chip(name: "None", image: thumbnails["none"], selected: engine.selectedLook == nil && !engine.usesPhotoLog) {
                             engine.select(nil)
                         }
-                        chip(name: "Log", image: thumbnails["log"], selected: engine.photoLog) { engine.setPhotoLog(true) }
+                        if engine.mode == .photo {
+                            chip(name: "Log", image: thumbnails["log"], selected: engine.photoLog) { engine.setPhotoLog(true) }
+                        }
                     } else {
                         chip(name: "Log", image: thumbnails["log"], selected: engine.selectedLook == nil) { engine.select(nil) }
                     }

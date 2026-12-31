@@ -10,7 +10,11 @@ struct PhotoEffects {
     var sharpen: Float = 0
     var vignette: Float = 0
     var blur: Float = 0
+    /// Portrait: the f-number, 0 = off. And where the user tapped, on the picture as the sensor sees it.
+    var stop: Float = 0
+    var focus: SIMD2<Float>?
 
+    /// Without Portrait, which comes after everything else.
     var isEmpty: Bool { sharpen == 0 && vignette == 0 && blur == 0 }
 }
 
@@ -84,10 +88,13 @@ enum PhotoGrader {
         // LUTs are made for sRGB. Without one the photo keeps the wider colours of the iPhone.
         let target = table == nil ? CGColorSpace(name: CGColorSpace.displayP3) ?? space : space
         let isDone = finished != nil && table == nil && effects.isEmpty
-        guard let picture = isDone ? finished : render(output, extent: image.extent.integral, space: target, context: context) else { return nil }
+        guard var picture = isDone ? finished : render(output, extent: image.extent.integral, space: target, context: context) else { return nil }
         context.clearCaches()
+        if effects.stop > 0, let soft = PortraitBlur.apply(picture, original: original, stop: effects.stop, focus: effects.focus, avoidsGraphics: given != nil) {
+            picture = soft
+        }
         // The HDR layer makes bright parts glow on the iPhone screen. It only fits a photo that still looks the same.
-        if table == nil, effects.blur == 0, let glow = HDRLayer(original, usesProcessor: given != nil) {
+        if table == nil, effects.blur == 0, effects.stop == 0, let glow = HDRLayer(original, usesProcessor: given != nil) {
             let details = cleaned(properties, notes: glow.notes, quality: quality)
             // The check opens the photo in HDR. For a very large one a small copy with the same layer is enough.
             var small: Data?

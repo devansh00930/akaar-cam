@@ -25,8 +25,10 @@ enum CameraMode: String, CaseIterable, Identifiable {
     case slowMotion = "SLO-MO"
     case video = "VIDEO"
     case photo = "PHOTO"
+    case portrait = "PORTRAIT"      // photos with a blurred background
 
     var id: String { rawValue }
+    var isStill: Bool { self == .photo || self == .portrait }
 }
 
 /// The newest clip or photo in Photos.

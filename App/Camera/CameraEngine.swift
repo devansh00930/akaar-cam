@@ -37,6 +37,9 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published private(set) var photoSize: PhotoSize
     @Published private(set) var photoRaw: Bool
     @Published private(set) var photoLog: Bool           // photos are saved as flat log
+    @Published private(set) var fStop: Float              // f-number of Portrait
+    @Published private(set) var autoMacro: Bool          // 1x photos take the 0.5x lens when something is too near
+    @Published private(set) var isMacro = false          // it does so right now
     @Published private(set) var isCheckingRaw = false
     @Published private(set) var canShoot48 = false
     @Published private(set) var canShootRaw = false
@@ -119,6 +122,10 @@ final class CameraEngine: NSObject, ObservableObject {
     private var reducer: NoiseReducer?                     // dataQueue
     private var reduceNoise = true                         // dataQueue
     private var backLens = Lens.wide                       // main
+    private var portraitLens = Lens.wide2x                 // main
+    private var tapPoint: SIMD2<Float>?                    // main, on the picture as the sensor sees it
+    private var manualHold = false                         // main, see takesOwnCamera
+    private var afterSetup: (() -> Void)?                  // main
     private var setupCount = 0                             // main
     private var lockCount = 0                              // main
     private var shotImage: CGImage?                        // main
@@ -194,6 +201,9 @@ final class CameraEngine: NSObject, ObservableObject {
         photoRaw = defaults.bool(forKey: "photoRaw")
         photoLog = defaults.bool(forKey: "photoLog")
         showReelsGuide = defaults.bool(forKey: "showReelsGuide")
+        let savedStop = defaults.float(forKey: "stop")
+        fStop = PortraitBlur.stops.contains(savedStop) ? savedStop : 2.8
+        autoMacro = defaults.object(forKey: "autoMacro") as? Bool ?? true
         let savedSlow = defaults.integer(forKey: "slowRate")
         slowRate = slowMotionRates.contains(savedSlow) ? savedSlow : 120
         let savedInterval = defaults.double(forKey: "lapseInterval")
@@ -210,6 +220,7 @@ final class CameraEngine: NSObject, ObservableObject {
         message = setupError ?? (Diagnostics.shared.crashedLastTime && ProcessInfo.processInfo.environment["AKAAR_SCREEN"] == nil
             ? "Akaar Cam closed by itself last time. You can send the report: Settings > Send problem report." : nil)
         backLens = lens
+        if let saved = Lens(rawValue: defaults.string(forKey: "portraitLens") ?? ""), saved != .front, saved != .ultraWide { portraitLens = saved }
         reduceNoise = noiseReduction
         rawStep = min(max(defaults.integer(forKey: "rawStep"), 0), CameraEngine.lastRawStep)
         if let id = defaults.string(forKey: "look") {
@@ -335,7 +346,7 @@ final class CameraEngine: NSObject, ObservableObject {
         case .video: return fps
         case .slowMotion: return slowRate
         case .timeLapse: return 30
-        case .photo: return 30
+        case .photo, .portrait: return 30
         }
     }
 
@@ -349,36 +360,92 @@ final class CameraEngine: NSObject, ObservableObject {
     var availableResolutions: [Resolution] { usesRaw ? Resolution.allCases : [.uhd, .hd] }
 
     /// Shutter speeds that fit the current mode.
-    var availableShutters: [Int] { shutterSpeeds.filter { mode == .photo || $0 >= cameraRate } }
+    var availableShutters: [Int] { shutterSpeeds.filter { mode.isStill || $0 >= cameraRate } }
 
     /// Portrait width divided by height.
     var previewAspect: CGFloat {
-        mode == .photo || calibration != .off || (usesRaw && resolution == .openGate) ? 3.0 / 4.0 : 9.0 / 16.0
+        mode.isStill || calibration != .off || (usesRaw && resolution == .openGate) ? 3.0 / 4.0 : 9.0 / 16.0
     }
 
     func setMode(_ value: CameraMode) {
         guard !isRecording, !isSaving, value != mode else { return }
         cancelCountdown()
+        let wasPortrait = mode == .portrait
         mode = value
+        manualHold = false
         updateLenses()
+        // Portrait remembers its own lens.
+        if lens != .front, value == .portrait || wasPortrait {
+            let next = value == .portrait ? portraitLens : backLens
+            lens = lenses.contains(next) ? next : .wide
+        }
         updateLook()
         applyFormat()
     }
 
     /// ProRAW is a developer format, so Simple does not use it.
-    var usesPhotoRaw: Bool { photoRaw && canShootRaw && !usesPhotoLog && !simple }
+    var usesPhotoRaw: Bool { mode != .portrait && photoRaw && canShootRaw && !usesPhotoLog && !simple }
 
     var usesPhotoLog: Bool { mode == .photo && photoLog && !simple }
 
+    func setStop(_ value: Float) {
+        guard value != fStop else { return }
+        fStop = value
+        UserDefaults.standard.set(value, forKey: "stop")
+        updateLook()
+    }
+
+    func setAutoMacro(_ value: Bool) {
+        changeCamera {
+            autoMacro = value
+            UserDefaults.standard.set(value, forKey: "autoMacro")
+        }
+    }
+
+    /// Two lenses that iOS runs as one camera. It goes to the 0.5x lens by itself when something is nearer than the 1x lens can focus.
+    /// 48 MP, ProRAW, log and manual controls need the 1x camera alone.
+    private var usesMacroCamera: Bool {
+        autoMacro && mode == .photo && lens == .wide && !manualHold && calibration == .off
+            && photoSize == .standard && !(photoRaw && !simple) && !usesPhotoLog
+    }
+
+    /// For changes that may need the other camera.
+    private func changeCamera(_ change: () -> Void) {
+        let before = usesMacroCamera
+        change()
+        if usesMacroCamera != before { applyFormat() }
+    }
+
+    /// The double cameras have no manual controls. The first use of one switches to the single camera and runs `next` there.
+    private func takesOwnCamera(_ next: @escaping () -> Void) -> Bool {
+        guard mode.isStill, calibration == .off else { return false }
+        if afterSetup != nil, !isReady {
+            afterSetup = next       // still switching
+            return true
+        }
+        guard isReady, let device, device.isVirtualDevice else { return false }
+        manualHold = true
+        afterSetup = next
+        applyFormat()
+        return true
+    }
+
+    /// Everything is automatic again, so the double camera can come back.
+    private func leaveManual() {
+        guard manualHold, isReady, exposureMode == .auto, autoWhiteBalance, autoFocus, calibration == .off else { return }
+        manualHold = false
+        applyFormat()
+    }
+
     func setPhotoLog(_ value: Bool) {
-        photoLog = value
+        changeCamera { photoLog = value }
         UserDefaults.standard.set(value, forKey: "photoLog")
         updateLook()
     }
 
     func setSimple(_ value: Bool) {
         guard !isRecording, !isSaving, value != simple else { return }
-        let before = usesRaw
+        let before = usesRaw, macroBefore = usesMacroCamera
         simple = value
         UserDefaults.standard.set(value, forKey: "simple")
         // RAW stays off afterwards, it is the heaviest mode and is switched on by hand.
@@ -388,19 +455,19 @@ final class CameraEngine: NSObject, ObservableObject {
         }
         Diagnostics.shared.note("simple \(value)")
         updateLook()
-        if usesRaw != before {
+        if usesRaw != before || usesMacroCamera != macroBefore {
             updateLenses()
             applyFormat()
         }
     }
 
     func setPhotoSize(_ value: PhotoSize) {
-        photoSize = value
+        changeCamera { photoSize = value }
         UserDefaults.standard.set(value.rawValue, forKey: "photoSize")
     }
 
     func setPhotoRaw(_ value: Bool) {
-        photoRaw = value
+        changeCamera { photoRaw = value }
         UserDefaults.standard.set(value, forKey: "photoRaw")
     }
 
@@ -419,19 +486,19 @@ final class CameraEngine: NSObject, ObservableObject {
 
     private func updateLenses() {
         lenses = Lens.allCases.filter { lens in
-            guard let device = lens.device else { return false }
+            guard let device = lens.device, !(mode == .portrait && lens == .ultraWide) else { return false }
             guard lens == .wide2x else { return true }
             // 2x uses zoom, which RAW does not allow.
             return !usesRaw && device.formats.contains { $0.secondaryNativeResolutionZoomFactors.contains(2) }
         }
         #if targetEnvironment(simulator)
         // No camera here: show every button, so the simulator check can see if they fit.
-        lenses = usesRaw ? Lens.allCases.filter { $0 != .wide2x } : Lens.allCases
-        canShoot48 = true
-        canShootRaw = true
+        lenses = usesRaw ? Lens.allCases.filter { $0 != .wide2x } : Lens.allCases.filter { mode != .portrait || $0 != .ultraWide }
+        canShoot48 = mode != .portrait
+        canShootRaw = mode != .portrait
         #endif
         if !lenses.contains(lens) { lens = lenses.contains(.wide) ? .wide : (lenses.first ?? .wide) }
-        if !lenses.contains(backLens) { backLens = .wide }
+        if mode != .portrait, !lenses.contains(backLens) { backLens = .wide }
     }
 
     // MARK: Lens, resolution and frame rate
@@ -440,7 +507,11 @@ final class CameraEngine: NSObject, ObservableObject {
         guard !isRecording, !isSaving else { return }
         guard value != lens else { return setZoomLevel(1) }      // a second tap undoes the pinch
         lens = value
-        if value != .front {
+        manualHold = false
+        if value != .front, mode == .portrait {
+            portraitLens = value
+            UserDefaults.standard.set(value.rawValue, forKey: "portraitLens")
+        } else if value != .front {
             backLens = value
             UserDefaults.standard.set(value.rawValue, forKey: "backLens")
         }
@@ -460,7 +531,7 @@ final class CameraEngine: NSObject, ObservableObject {
         let before = stabilizes
         spotFix = value
         UserDefaults.standard.set(value, forKey: "spotFix")
-        if stabilizes != before, mode != .photo, calibration == .off { applyFormat() } else { updateFix() }
+        if stabilizes != before, !mode.isStill, calibration == .off { applyFormat() } else { updateFix() }
     }
 
     func setDehaze(_ value: Float) {
@@ -541,7 +612,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     /// Front camera <-> the back lens used last.
     func flipCamera() {
-        setLens(lens == .front ? backLens : .front)
+        setLens(lens != .front ? .front : mode == .portrait ? portraitLens : backLens)
     }
 
     /// RAW comes straight from the sensor, so it has no zoom.
@@ -551,7 +622,7 @@ final class CameraEngine: NSObject, ObservableObject {
         guard canZoom else { return }
         let level = min(max(value, 1), 5)
         withDevice { device in
-            let factor = (lens == .wide2x ? 2 : 1) * level
+            let factor = CameraEngine.baseZoom(device, lens) * level
             device.videoZoomFactor = min(max(factor, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
         }
         zoom = level
@@ -606,6 +677,7 @@ final class CameraEngine: NSObject, ObservableObject {
         let mode = self.mode, raw = usesRaw
         let lens = self.lens, resolution = cameraResolution, fps = cameraRate
         let stabilization = stabilizes, isCalibrating = calibration != .off
+        let depth = mode == .portrait && !manualHold, macro = usesMacroCamera
         setupCount += 1
         let count = setupCount
         isReady = false
@@ -622,7 +694,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 let device = try guarded {
                     isCalibrating ? try configureCalibration(lens: lens)
                         : raw ? try configureRaw(lens: lens, resolution: resolution, fps: fps)
-                        : mode == .photo ? try configurePhoto(lens: lens)
+                        : mode.isStill ? try configureStill(lens: lens, isPortrait: mode == .portrait, depth: depth, macro: macro)
                         : try configure(lens: lens, resolution: resolution, fps: fps, stabilization: stabilization)
                 }
                 if !session.isRunning { try guarded { session.startRunning() } }
@@ -724,7 +796,7 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     /// The largest normal 4:3 format that iOS marks for photos.
-    private static func photoFormat(for device: AVCaptureDevice) -> AVCaptureDevice.Format? {
+    static func photoFormat(for device: AVCaptureDevice) -> AVCaptureDevice.Format? {
         func score(_ format: AVCaptureDevice.Format) -> Int {
             let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             let photo = format.supportedMaxPhotoDimensions.map { Int($0.width) }.max() ?? 0
@@ -776,6 +848,9 @@ final class CameraEngine: NSObject, ObservableObject {
     private func useInput(_ device: AVCaptureDevice) throws {
         guard videoInput?.device != device else { return }
         let input = try AVCaptureDeviceInput(device: device)
+        // The next camera may not have depth.
+        if photoOutput.isPortraitEffectsMatteDeliveryEnabled { photoOutput.isPortraitEffectsMatteDeliveryEnabled = false }
+        if photoOutput.isDepthDataDeliveryEnabled { photoOutput.isDepthDataDeliveryEnabled = false }
         let old = videoInput
         if let old { session.removeInput(old) }
         guard session.canAddInput(input) else {
@@ -994,7 +1069,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     /// Call with the device locked.
     private func setZoom(_ device: AVCaptureDevice, lens: Lens) {
-        let zoom: CGFloat = lens == .wide2x ? 2 : 1
+        let zoom = CameraEngine.baseZoom(device, lens)
         device.videoZoomFactor = min(max(zoom, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
     }
 
@@ -1029,11 +1104,47 @@ final class CameraEngine: NSObject, ObservableObject {
 
     // MARK: Photo setup
 
-    private func configurePhoto(lens: Lens) throws -> AVCaptureDevice {
-        guard let device = lens.device else { throw CameraError.noCamera }
+    /// The zoom at which a camera shows what the button of this lens says.
+    static func baseZoom(_ device: AVCaptureDevice, _ lens: Lens) -> CGFloat {
+        let own: CGFloat = lens == .wide2x ? 2 : 1
+        guard device.isVirtualDevice, let first = device.virtualDeviceSwitchOverVideoZoomFactors.first else { return own }
+        return CGFloat(truncating: first) * own
+    }
+
+    /// The camera made of two lenses, or the front camera that sees depth. nil when this lens has none.
+    private static func doubleCamera(for lens: Lens) -> AVCaptureDevice? {
+        switch lens {
+        case .ultraWide: return nil
+        case .wide: return AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
+        case .wide2x:
+            // Only when it also reads the middle of the 48 MP sensor. Otherwise the picture would be soft.
+            guard let device = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) else { return nil }
+            let zoom = baseZoom(device, lens)
+            return device.formats.contains { $0.secondaryNativeResolutionZoomFactors.contains { abs($0 - zoom) < 0.05 } } ? device : nil
+        case .tele: return AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back)
+        case .front: return AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
+        }
+    }
+
+    /// Tries the double camera first. If iOS refuses anything, the single camera works like before.
+    private func configureStill(lens: Lens, isPortrait: Bool, depth: Bool, macro: Bool) throws -> AVCaptureDevice {
+        if depth || macro, let double = CameraEngine.doubleCamera(for: lens) {
+            do {
+                return try guarded { try self.configurePhoto(lens: lens, on: double, isPortrait: isPortrait, depth: depth) }
+            } catch {
+                Diagnostics.shared.note("double camera refused: \(error.localizedDescription)")
+            }
+        }
+        return try configurePhoto(lens: lens, on: lens.device, isPortrait: isPortrait, depth: false)
+    }
+
+    private func configurePhoto(lens: Lens, on camera: AVCaptureDevice?, isPortrait: Bool, depth: Bool) throws -> AVCaptureDevice {
+        guard let device = camera else { throw CameraError.noCamera }
         try usePhotoFormat(device)
         try editSession {
-            photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
+            if photoOutput.isPortraitEffectsMatteDeliveryEnabled { photoOutput.isPortraitEffectsMatteDeliveryEnabled = false }
+            if photoOutput.isDepthDataDeliveryEnabled { photoOutput.isDepthDataDeliveryEnabled = false }
+            photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported && !isPortrait
             photoOutput.maxPhotoQualityPrioritization = .quality
             setFastCapture(false, zeroLag: true)
         }
@@ -1042,6 +1153,10 @@ final class CameraEngine: NSObject, ObservableObject {
             setZoom(device, lens: lens)
             // The wide colours of the iPhone. In sRGB strong red and green get cut off.
             if device.activeFormat.supportedColorSpaces.contains(.P3_D65) { device.activeColorSpace = .P3_D65 }
+            // The 0.5x lens may help out when the subject is too near.
+            if device.isVirtualDevice, !depth, !device.supportedFallbackPrimaryConstituentDevices.isEmpty {
+                device.fallbackPrimaryConstituentDevices = device.supportedFallbackPrimaryConstituentDevices
+            }
         }
         Diagnostics.shared.note("photo colours \(device.activeColorSpace == .P3_D65 ? "P3" : "sRGB")")
 
@@ -1050,15 +1165,32 @@ final class CameraEngine: NSObject, ObservableObject {
         let usual = CMVideoDimensions(width: 4032, height: 3024)
         let normal: CMVideoDimensions = sizes.last(where: { $0.width <= 4100 }) ?? sizes.first ?? usual
         let full: CMVideoDimensions = sizes.last ?? normal
-        photoOutput.maxPhotoDimensions = full
+        photoOutput.maxPhotoDimensions = isPortrait ? normal : full
+        if depth {
+            guard photoOutput.isDepthDataDeliverySupported else { throw CameraError.noCamera }
+            try editSession {
+                photoOutput.isDepthDataDeliveryEnabled = true
+                if photoOutput.isPortraitEffectsMatteDeliverySupported { photoOutput.isPortraitEffectsMatteDeliveryEnabled = true }
+            }
+            // Depth can limit the zoom, and then the button would show the wrong picture.
+            try editDevice(device) { setZoom(device, lens: lens) }
+            let zoom = CameraEngine.baseZoom(device, lens)
+            guard abs(device.videoZoomFactor - zoom) < 0.05 else { throw CameraError.noCamera }
+        }
+        if device.isVirtualDevice || depth {
+            Diagnostics.shared.note("double camera \(device.localizedName), zoom \(device.videoZoomFactor), depth \(photoOutput.isDepthDataDeliveryEnabled), "
+                + "matte \(photoOutput.isPortraitEffectsMatteDeliveryEnabled), up to \(full.width)")
+        }
         let raw = photoOutput.availableRawPhotoPixelFormatTypes.first { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) } ?? 0
         let flash = photoOutput.supportedFlashModes.contains(.on)
         DispatchQueue.main.async { [self] in
             normalPhotoSize = normal
             fullPhotoSize = full
-            canShoot48 = full.width > 8000 && lens != .wide2x
+            let own = lens.device?.formats.contains { $0.supportedMaxPhotoDimensions.contains { $0.width > 8000 } } ?? false
+            canShoot48 = !isPortrait && (full.width > 8000 || (device.isVirtualDevice && own)) && lens != .wide2x
             photoFormat = raw
-            canShootRaw = raw != 0
+            if raw != 0 { UserDefaults.standard.set(true, forKey: "hasProRAW") }
+            canShootRaw = !isPortrait && (raw != 0 || (device.isVirtualDevice && UserDefaults.standard.bool(forKey: "hasProRAW")))
             hasFlash = flash
         }
         return device
@@ -1068,10 +1200,12 @@ final class CameraEngine: NSObject, ObservableObject {
         self.device = device
         rotation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
         isoRange = device.activeFormat.minISO...device.activeFormat.maxISO
-        canFocus = device.isLockingFocusWithCustomLensPositionSupported
+        canFocus = (device.isVirtualDevice ? lens.device ?? device : device).isLockingFocusWithCustomLensPositionSupported
+        isMacro = false
+        tapPoint = nil
         lock.lock()
         aids.mirror = lens == .front
-        aids.plain = mode == .photo && calibration == .off
+        aids.plain = mode.isStill && calibration == .off
         clipLevel = 0.80
         frame = nil
         backdrop = nil
@@ -1093,6 +1227,9 @@ final class CameraEngine: NSObject, ObservableObject {
         allAuto()
         updateStorage()
         isReady = true
+        let next = afterSetup
+        afterSetup = nil
+        next?()
     }
 
     // MARK: Manual controls
@@ -1113,6 +1250,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     func setExposureMode(_ value: ExposureMode) {
         exposureMode = value
+        if value != .auto, takesOwnCamera({ [weak self] in self?.setExposureMode(value) }) { return }
         releaseLock()
         switch value {
         case .auto:
@@ -1124,9 +1262,10 @@ final class CameraEngine: NSObject, ObservableObject {
                     device.exposureMode = .continuousAutoExposure
                 }
             }
+            leaveManual()
         case .shutter:
             // 180 degree shutter: the natural amount of motion blur.
-            shutter = mode == .photo ? 60 : shutterSpeeds.first { $0 >= cameraRate * 2 } ?? 500
+            shutter = mode.isStill ? 60 : shutterSpeeds.first { $0 >= cameraRate * 2 } ?? 500
             applyExposure()
         case .manual:
             applyExposure()
@@ -1156,7 +1295,7 @@ final class CameraEngine: NSObject, ObservableObject {
         withDevice { device in
             guard device.isExposureModeSupported(.custom) else { return }
             let format = device.activeFormat
-            var duration = CMTime(value: 1, timescale: CMTimeScale(mode == .photo ? shutter : max(shutter, cameraRate)))
+            var duration = CMTime(value: 1, timescale: CMTimeScale(mode.isStill ? shutter : max(shutter, cameraRate)))
             duration = CMTimeMaximum(format.minExposureDuration, CMTimeMinimum(duration, format.maxExposureDuration))
             let safeISO = min(max(iso, format.minISO), format.maxISO)
             device.setExposureModeCustom(duration: duration, iso: safeISO, completionHandler: nil)
@@ -1200,6 +1339,7 @@ final class CameraEngine: NSObject, ObservableObject {
                     device.whiteBalanceMode = .continuousAutoWhiteBalance
                 }
             }
+            leaveManual()
         } else {
             setKelvin(kelvin)
         }
@@ -1208,6 +1348,7 @@ final class CameraEngine: NSObject, ObservableObject {
     func setKelvin(_ value: Float) {
         kelvin = value
         autoWhiteBalance = false
+        if takesOwnCamera({ [weak self] in self?.setKelvin(value) }) { return }
         withDevice { device in
             guard device.isLockingWhiteBalanceWithCustomDeviceGainsSupported else { return }
             let target = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: value, tint: 0)
@@ -1224,6 +1365,7 @@ final class CameraEngine: NSObject, ObservableObject {
         autoFocus = value
         releaseLock()
         if value {
+            tapPoint = nil
             withDevice { device in
                 if device.isFocusPointOfInterestSupported {
                     device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
@@ -1232,6 +1374,7 @@ final class CameraEngine: NSObject, ObservableObject {
                     device.focusMode = .continuousAutoFocus
                 }
             }
+            leaveManual()
         } else {
             setFocus(focusPosition)
         }
@@ -1240,6 +1383,7 @@ final class CameraEngine: NSObject, ObservableObject {
     func setFocus(_ value: Float) {
         focusPosition = value
         autoFocus = false
+        if takesOwnCamera({ [weak self] in self?.setFocus(value) }) { return }
         withDevice { device in
             guard device.isLockingFocusWithCustomLensPositionSupported else { return }
             device.setFocusModeLocked(lensPosition: min(max(value, 0), 1), completionHandler: nil)
@@ -1251,6 +1395,7 @@ final class CameraEngine: NSObject, ObservableObject {
         releaseLock()
         let x = lens == .front ? 1 - point.x : point.x
         let sensorPoint = CGPoint(x: point.y, y: 1 - x)
+        tapPoint = lens == .front ? nil : SIMD2(Float(sensorPoint.x), Float(sensorPoint.y))
         withDevice { device in
             if autoFocus, device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.continuousAutoFocus) {
                 device.focusPointOfInterest = sensorPoint
@@ -1373,7 +1518,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     private var recipe: Recipe? {
         guard !simple, !usesPhotoLog else { return nil }
-        let isPhoto = mode == .photo
+        let isPhoto = mode.isStill
         guard edits.changesColor || (isPhoto && selectedLook != nil && strength < 1)
                 || (isPhoto && selectedLook == nil && !edits.isEmpty) else { return nil }
         return Recipe(edits: edits, base: isPhoto ? luts.natural.flatMap { luts.table(for: $0) } : nil,
@@ -1387,7 +1532,7 @@ final class CameraEngine: NSObject, ObservableObject {
             state.lut = processor.flatMap { LUTStore.flat(device: $0.device) }
         } else if simple {
             // Photos are normal pictures already. Video becomes one with the Natural LUT.
-            if let processor, mode != .photo, let natural = luts.natural {
+            if let processor, !mode.isStill, let natural = luts.natural {
                 state.lut = luts.texture(for: natural, device: processor.device)
                 if enhance {
                     if simpleLUT == nil, let table = luts.table(for: natural) {
@@ -1419,6 +1564,8 @@ final class CameraEngine: NSObject, ObservableObject {
                 state.strength = strength
             }
         }
+        // The live picture shows the blur around people. The photo itself also knows other things.
+        if mode == .portrait { state.blur = PortraitBlur.previewAmount(fStop) }
         lock.lock()
         look = state
         lock.unlock()
@@ -1572,7 +1719,7 @@ final class CameraEngine: NSObject, ObservableObject {
         switch mode {
         case .slowMotion: return .slow
         case .timeLapse: return .lapse(interval: lapseInterval)
-        case .video, .photo: return usesRaw ? .even : .live
+        case .video, .photo, .portrait: return usesRaw ? .even : .live
         }
     }
 
@@ -1671,7 +1818,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     private func shoot() {
         guard calibration == .off else { return }
-        if mode == .photo { takePhoto() } else { startRecording() }
+        if mode.isStill { takePhoto() } else { startRecording() }
     }
 
     private func cancelCountdown() {
@@ -1681,7 +1828,7 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     private func takePhoto() {
-        guard mode == .photo, isReady, !isSaving else { return }
+        guard mode.isStill, isReady, !isSaving else { return }
         keepShotImage()
         isSaving = true
         let raw = usesPhotoRaw || (usesPhotoLog && canShootRaw) ? photoFormat : 0
@@ -1708,6 +1855,16 @@ final class CameraEngine: NSObject, ObservableObject {
             }
             settings.maxPhotoDimensions = size
             settings.photoQualityPrioritization = .quality
+            if raw == 0, photoOutput.isDepthDataDeliveryEnabled {
+                settings.isDepthDataDeliveryEnabled = true
+                settings.embedsDepthDataInPhoto = true
+                if photoOutput.isPortraitEffectsMatteDeliveryEnabled {
+                    settings.isPortraitEffectsMatteDeliveryEnabled = true
+                    settings.embedsPortraitEffectsMatteInPhoto = true
+                }
+            }
+            // Two pictures put together would move the spots that Spot Fix repairs.
+            if photoOutput.isVirtualDeviceFusionSupported { settings.isAutoVirtualDeviceFusionEnabled = false }
             if photoOutput.supportedFlashModes.contains(.on) { settings.flashMode = flash ? .on : .off }
             stillLock.lock()
             stills.insert(settings.uniqueID)
@@ -1756,8 +1913,14 @@ final class CameraEngine: NSObject, ObservableObject {
             // ProRAW stays untouched. A normal photo gets the LUT that is on screen.
             let recipe = isRaw ? nil : self.recipe
             let table = isRaw || simple ? nil : selectedLook.flatMap { luts.table(for: $0) }
-            let effects = isRaw || simple ? PhotoEffects()
+            var effects = isRaw || simple ? PhotoEffects()
                 : PhotoEffects(sharpen: edits[.sharpness], vignette: edits[.vignette], blur: edits[.blur])
+            if mode == .portrait {
+                effects.blur = 0
+                effects.stop = fStop
+                effects.focus = tapPoint
+            }
+            let isPortrait = mode == .portrait, done = effects
             if usesAI, !isRaw, let ai {
                 // The camera is free again as soon as the photo is stored. The AI saves it to Photos later.
                 // Natural is just a normal photo, there the AI sets light and colour itself.
@@ -1766,7 +1929,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 DispatchQueue.global(qos: .userInitiated).async {
                     let graded = isPlain ? nil : recipe?.table() ?? table
                     DispatchQueue.main.async {
-                        if ai.add(data, fix: fix, lens: lens, table: graded, effects: effects, thumbnail: image) {
+                        if ai.add(data, fix: fix, lens: lens, table: graded, effects: done, thumbnail: image) {
                             self.lastShot = Shot(id: "", isVideo: false, image: self.shotImage ?? image)
                             self.saveEnded(nil)
                         } else {
@@ -1778,12 +1941,13 @@ final class CameraEngine: NSObject, ObservableObject {
             }
             DispatchQueue.global(qos: .userInitiated).async {
                 let repairs = !isRaw && repair?.isActive == true
-                guard repairs || recipe != nil || table != nil || !effects.isEmpty else { return self.savePhoto(data, lutFailed: false) }
+                guard repairs || recipe != nil || table != nil || !done.isEmpty || isPortrait else { return self.savePhoto(data, lutFailed: false) }
                 let began = Date()
-                let graded = PhotoGrader.grade(data, table: recipe?.table() ?? table, strength: 1, effects: effects,
+                let graded = PhotoGrader.grade(data, table: recipe?.table() ?? table, strength: 1, effects: done,
                                                repair: repairs ? repair : nil)
                 Diagnostics.shared.note(String(format: "photo finished in %.1f s, fix %@, enhance %@", Date().timeIntervalSince(began),
                                                repairs ? "on" : "off", repair?.enhance == true ? "on" : "off"))
+                if isPortrait { Diagnostics.shared.note(PortraitBlur.note) }
                 self.savePhoto(graded ?? data, lutFailed: graded == nil)
             }
         }
@@ -1871,8 +2035,14 @@ final class CameraEngine: NSObject, ObservableObject {
             }
         }
         guard let device else { return }
+        let near = mode == .photo && lens == .wide && isReady && device.isVirtualDevice && device.activePrimaryConstituent?.deviceType == .builtInUltraWideCamera
+        if near != isMacro {
+            isMacro = near
+            Diagnostics.shared.note("macro \(near)")
+            updateFix()
+        }
         // Enhance needs to know how much grain there is.
-        if enhance, mode != .photo, abs(log2(max(device.iso, 1) / max(fixedISO, 1))) > 0.2 {
+        if enhance, !mode.isStill, abs(log2(max(device.iso, 1) / max(fixedISO, 1))) > 0.2 {
             fixedISO = device.iso
             updateFix()
         }

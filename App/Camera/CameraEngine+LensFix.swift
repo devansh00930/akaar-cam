@@ -50,20 +50,21 @@ extension CameraEngine {
     /// What the panel says about the lens in use.
     var spotText: String {
         if lens == .front { return "Not for the front camera" }
+        if mode == .portrait { return "Not in Portrait" }
         guard let map = spotMap else { return "\(lens.camera.rawValue) is not calibrated yet" }
         let count = map.spots.count
         return count == 0 ? "\(lens.camera.rawValue) is clean" : "\(lens.camera.rawValue): \(count) spot\(count == 1 ? "" : "s") fixed"
     }
 
     /// ProRAW files stay as the camera made them.
-    var usesEnhance: Bool { enhance && !(mode == .photo && usesPhotoRaw) }
+    var usesEnhance: Bool { enhance && !(mode.isStill && usesPhotoRaw) }
 
     /// The photo AI, for normal photos only.
-    var usesAI: Bool { aiEnhance && ai != nil && mode == .photo && !usesPhotoRaw && !usesPhotoLog }
+    var usesAI: Bool { aiEnhance && ai != nil && mode.isStill && !usesPhotoRaw && !usesPhotoLog }
 
     var enhanceText: String {
-        if mode == .photo, usesPhotoRaw { return "Not for ProRAW" }
-        let isFlat = mode == .photo ? usesPhotoLog : !savesLook
+        if mode.isStill, usesPhotoRaw { return "Not for ProRAW" }
+        let isFlat = mode.isStill ? usesPhotoLog : !savesLook
         return isFlat ? "Adds detail, log stays flat" : "Better light, detail and colour"
     }
 
@@ -71,18 +72,19 @@ extension CameraEngine {
     func updateFix() {
         var fix = LensFix()
         if let device, lens != .front {
-            if fixesSpots, let map = spotMap, let gain = gainTexture(for: lens.camera, map: map) {
+            // Close-up photos come from the 0.5x lens. Depth moves the picture a little, so Portrait has no Spot Fix.
+            if fixesSpots, !isMacro, mode != .portrait, let map = spotMap, let gain = gainTexture(for: lens.camera, map: map) {
                 fix.gain = gain
                 fix.uniforms.spot = 1
                 let isRawCut = usesRaw && resolution != .openGate
                 fix.uniforms.scale = LensFix.scale(
                     fieldOfView: CameraEngine.fieldOfView(device), mapFieldOfView: map.fieldOfView,
-                    zoom: Float(device.videoZoomFactor), aspect: mode == .photo || (usesRaw && !isRawCut) ? 0.75 : 9.0 / 16.0,
+                    zoom: Float(device.videoZoomFactor / (CameraEngine.baseZoom(device, .wide))), aspect: mode.isStill || (usesRaw && !isRawCut) ? 0.75 : 9.0 / 16.0,
                     cut: isRawCut ? 3840.0 / 4032.0 : 1)
             }
             fix.dehaze = dehaze
         }
-        if usesEnhance, mode != .photo {
+        if usesEnhance, !mode.isStill {
             fix.enhance(flat: !savesLook, iso: device?.iso ?? 100, isClean: noiseReduction)
         }
         if calibration != .off { fix = LensFix() }
@@ -90,6 +92,8 @@ extension CameraEngine {
     }
 
     static func fieldOfView(_ device: AVCaptureDevice) -> Float {
+        // The double camera shows what its 1x lens sees.
+        if device.isVirtualDevice, let own = Lens.wide.device, let format = photoFormat(for: own) { return format.videoFieldOfView }
         let format = device.activeFormat
         let corrected = format.geometricDistortionCorrectedVideoFieldOfView
         return device.isGeometricDistortionCorrectionEnabled && corrected > 0 ? corrected : format.videoFieldOfView

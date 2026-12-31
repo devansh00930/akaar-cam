@@ -120,6 +120,73 @@ if let (after, result) = try run("ai_6", jpeg(CIImage(cgImage: canvas.makeImage(
     if worst > 0.035 { fail("there are seams between the tiles") }
 }
 
+// The colour guard: white stays white, a pale sky does not get paler, dark places get no colour of their own.
+do {
+    let white = AIFinisher.natural(SIMD3(0.92, 0.92, 0.93), from: SIMD3(1, 1, 1)), sky = AIFinisher.natural(SIMD3(0.78, 0.82, 0.86), from: SIMD3(0.6, 0.66, 0.72))
+    let dark = AIFinisher.natural(SIMD3(0.09, 0.05, 0.12), from: SIMD3(0.07, 0.07, 0.07))
+    print("AI TEST natural: white", white, "sky", sky, "dark", dark)
+    if white.min() < 0.985 { fail("white is grey") }
+    if sky.y > 0.71 { fail("the sky is pale") }
+    if dark.max() - dark.min() > 0.012 { fail("dark places are coloured") }
+}
+
+// Portrait
+func texture(_ image: CIImage, _ part: CGRect) -> Float {
+    let edges = image.cropped(to: part.insetBy(dx: -8, dy: -8)).applyingFilter("CIPhotoEffectMono").applyingFilter("CIEdges", parameters: [kCIInputIntensityKey: 4])
+    return average(edges, part).y
+}
+func portrait(_ name: String, _ photo: Data, stop: Float, focus: SIMD2<Float>? = nil) throws -> (CIImage, CIImage) {
+    let before = moved(CIImage(data: photo, options: [.applyOrientationProperty: true])!)
+    let began = Date()
+    let result = try finisher.finish(photo, fix: LensFix(), table: nil, effects: PhotoEffects(stop: stop, focus: focus))
+    let after = CIImage(data: result.data, options: [.applyOrientationProperty: true])!
+    print("AI TEST \(name):", PortraitBlur.note, String(format: "%.1f s", Date().timeIntervalSince(began)))
+    sheet(before, after, name)
+    return (before, after)
+}
+_ = try portrait("ai_7", jpeg(turned, [kCGImagePropertyOrientation as String: 6]), stop: 2)
+if !PortraitBlur.note.contains("subject person") { fail("portrait did not find the person") }
+
+/// A photo with a depth picture in it, stored sideways: the lower part of the upright photo is near.
+do {
+    let photo = moved(CIImage(contentsOf: URL(fileURLWithPath: "build/samples/2.jpg"))!.applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: 0.7]))
+    let side = moved(photo.oriented(.left))        // orientation 6 turns it back
+    let w = 240, h = 320                            // sideways like the photo
+    var near = [Float](repeating: 0, count: w * h)
+    // Upright top = left side of the stored picture (orientation 6).
+    for y in 0..<h { for x in 0..<w { near[y * w + x] = 0.2 + 1.8 * Float(x) / Float(w - 1) } }
+    let shape: [String: Any] = [kCGImagePropertyPixelFormat as String: Int(kCVPixelFormatType_DisparityFloat32), kCGImagePropertyWidth as String: w,
+                                kCGImagePropertyHeight as String: h, kCGImagePropertyBytesPerRow as String: w * 4]
+    let info: [String: Any] = [kCGImageAuxiliaryDataInfoData as String: near.withUnsafeBufferPointer { Data(buffer: $0) }, kCGImageAuxiliaryDataInfoDataDescription as String: shape]
+    let data = NSMutableData()
+    let d = CGImageDestinationCreateWithData(data, UTType.heic.identifier as CFString, 1, nil)!
+    let e = side.extent.integral.insetBy(dx: 1, dy: 1)
+    CGImageDestinationAddImage(d, context.createCGImage(side, from: e, format: .RGBA8, colorSpace: p3)!, [kCGImagePropertyOrientation as String: 6] as CFDictionary)
+    CGImageDestinationAddAuxiliaryDataInfo(d, kCGImageAuxiliaryDataTypeDisparity, info as CFDictionary)
+    if !CGImageDestinationFinalize(d) { fail("no test photo with depth") }
+    let source = CGImageSourceCreateWithData(data, nil)!
+    if let map = PortraitBlur.depth(in: source, turn: .right) {
+        print("AI TEST depth", map.width, map.height, "top", map.at(0.5, 0.05), "bottom", map.at(0.5, 0.95))
+        if map.at(0.5, 0.05) > map.at(0.5, 0.95) { fail("the depth is upside down") }
+        // Tap near the bottom of the upright photo: stored x is large.
+        let (before, after) = try portrait("ai_8", data as Data, stop: 1.4, focus: SIMD2(0.93, 0.5))
+        let plain = try finisher.finish(data as Data, fix: LensFix(), table: nil, effects: PhotoEffects())
+        let sharp = CIImage(data: plain.data, options: [.applyOrientationProperty: true])!, a = after.extent
+        let low = CGRect(x: a.width * 0.2, y: a.height * 0.04, width: a.width * 0.6, height: a.height * 0.06)
+        let high = CGRect(x: a.width * 0.2, y: a.height * 0.85, width: a.width * 0.6, height: a.height * 0.1)
+        print("AI TEST portrait edges: bottom", texture(after, low) / max(texture(sharp, low), 0.0001), "top", texture(after, high) / max(texture(sharp, high), 0.0001), before.extent.size)
+        if texture(after, low) < texture(sharp, low) * 0.6 { fail("the sharp part is blurred") }
+        if texture(after, high) > texture(sharp, high) * 0.75 { fail("the far part is not blurred") }
+    } else { fail("the depth was not found") }
+}
+// Without AI, with a LUT, the thing in the middle
+do {
+    let photo = jpeg(CIImage(contentsOf: URL(fileURLWithPath: "build/samples/4.jpg"))!)
+    let made = PhotoGrader.grade(photo, table: nil, strength: 1, effects: PhotoEffects(stop: 2))
+    print("AI TEST portrait without AI:", PortraitBlur.note, made?.count ?? 0)
+    if let made { sheet(moved(CIImage(data: photo)!), CIImage(data: made)!, "ai_9") } else { fail("portrait without AI") }
+}
+
 // Stops at once when the app goes to the background
 do {
     _ = try finisher.finish(jpeg(person), fix: LensFix(), table: nil, effects: PhotoEffects(), isPaused: { true })
