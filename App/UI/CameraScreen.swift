@@ -118,10 +118,12 @@ struct CameraScreen: View {
         case "ai":
             panel = .fix
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { engine.fakePhotoMode() }
-        case "portrait": engine.setMode(.portrait)
+        case "portrait": DispatchQueue.main.asyncAfter(deadline: .now() + 3) { engine.fakePhotoMode(.portrait) }
         case "photosettings":
-            engine.setMode(.photo)
-            showSettings = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                engine.fakePhotoMode()
+                showSettings = true
+            }
         case "photo":
             engine.setMode(.photo)
             engine.fakeShot()

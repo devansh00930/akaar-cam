@@ -181,7 +181,7 @@ do {
 }
 // Without AI, with a LUT, the thing in the middle
 do {
-    let photo = jpeg(CIImage(contentsOf: URL(fileURLWithPath: "build/samples/4.jpg"))!)
+    let photo = jpeg(CIImage(contentsOf: URL(fileURLWithPath: "build/samples/3.jpg"))!)
     let made = PhotoGrader.grade(photo, table: nil, strength: 1, effects: PhotoEffects(stop: 2))
     print("AI TEST portrait without AI:", PortraitBlur.note, made?.count ?? 0)
     if let made { sheet(moved(CIImage(data: photo)!), CIImage(data: made)!, "ai_9") } else { fail("portrait without AI") }

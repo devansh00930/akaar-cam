@@ -153,7 +153,7 @@ final class AIFinisher {
             if isNoisy { words.append("noise cleaned") }
             let millions = Int((picture.extent.width * picture.extent.height / 1_000_000).rounded())
             words.append("\(millions) MP")
-            if effects.stop > 0 { words.append("portrait") }
+            if effects.stop > 0 { words.append(PortraitBlur.foundNothing ? "no blur, nothing found to keep sharp" : "portrait") }
             return Result(data: data, summary: words.joined(separator: ", "), insight: insight, steps: timings.joined(separator: ", "))
         }
     }
@@ -657,7 +657,7 @@ final class AIFinisher {
                         let part = open * min((least - now) / least * 3, 1)
                         c += (input * (least / max(was, 0.0001)) - c) * part
                     }
-                    if !table.isEmpty { c = AIFinisher.natural(c, from: input) }
+                    if !table.isEmpty { c = AIFinisher.natural(c, from: input, isPerson: insight.subject == .person) }
                     let level = max((c * AIFinisher.weights).sum(), 0.001)
                     if gamma < 1 { c *= pow(level, gamma - 1) }
                     // White stays white, the correction is for skin and everything of that brightness.
@@ -673,7 +673,7 @@ final class AIFinisher {
 
     /// Keeps the colour model from overdoing it. Measured next to the iPhone's own photos: it made white grey, the sky pale,
     /// colours a third stronger and dark places purple.
-    static func natural(_ made: SIMD3<Float>, from input: SIMD3<Float>) -> SIMD3<Float> {
+    static func natural(_ made: SIMD3<Float>, from input: SIMD3<Float>, isPerson: Bool = false) -> SIMD3<Float> {
         func smooth(_ a: Float, _ b: Float, _ x: Float) -> Float {
             let t = min(max((x - a) / (b - a), 0), 1)
             return t * t * (3 - 2 * t)
@@ -687,6 +687,11 @@ final class AIFinisher {
         let before = (own * own).sum().squareRoot(), after = (colour * colour).sum().squareRoot()
         let limit = before * 1.1 + 0.004
         if after > limit { colour *= (limit + (after - limit) * 0.35) / after }
+        if isPerson, was > 0.02 {
+            // Skin that gets brighter keeps its warmth.
+            let warm = own * min(max(light / was, 1), 1.25)
+            if after < (warm * warm).sum().squareRoot() * 0.97 { colour += (warm - colour) * 0.75 }
+        }
         return SIMD3(repeating: light) + colour
     }
 }

@@ -24,6 +24,9 @@ enum PortraitBlur {
         set { lock.lock(); last = newValue; lock.unlock() }
     }
 
+    /// The last photo has no blur, because there was nothing to keep sharp.
+    static var foundNothing: Bool { note.contains("nothing found") }
+
     /// One value per point, rows from the top.
     struct Grid {
         var values: [Float]
@@ -127,7 +130,7 @@ enum PortraitBlur {
 
         let most = radius(stop) * Float(max(w, h)) * plan.strength
         guard most > 0.6 else { return nil }
-        let soft = blurred(bytes, plan.part, keep: plan.keep, most: most)
+        let soft = blurred(bytes, plan.part, keep: plan.keep, hold: plan.hold, most: most)
 
         // Over the photo in full size
         guard let pixels = malloc(row * height) else { return nil }
@@ -179,6 +182,7 @@ enum PortraitBlur {
     struct Plan {
         var part: Grid          // 0 sharp ... 1 full blur
         var keep: Grid          // the subject, stays sharp
+        var hold: Grid          // how much its colours stay out of the background
         var strength: Float     // a wall right behind the subject blurs less than a far one
     }
 
@@ -190,7 +194,7 @@ enum PortraitBlur {
     static func plan(mask: Grid?, depth: Grid?, point: SIMD2<Float>?, width w: Int, height h: Int) -> Plan {
         guard let depth else {
             let keep = mask ?? Grid(w, h, 1)
-            return Plan(part: Grid(w, h, 1), keep: keep, strength: 1)
+            return Plan(part: Grid(w, h, 1), keep: keep, hold: keep.boxed(max(w, h) / 500).map { min($0 * 4, 1) }, strength: 1)
         }
         // Which distance is sharp?
         var near: [Float] = []
@@ -221,17 +225,23 @@ enum PortraitBlur {
                 clean.values[i] += (sum.values[i] / count.values[i] - clean.values[i]) * part
             }
         }
-        var part = Grid(w, h), keep = Grid(w, h)
+        var part = Grid(w, h), keep = Grid(w, h), hold = Grid(w, h)
+        let around = mask?.boxed(max(w, h) / 500)
         for i in 0..<(w * h) {
             let d = (sharp - clean.values[i]) / span
             let behind = min(max(d - 0.1, 0) / 0.9, 1)
             let before = min(max((clean.values[i] - sharp) / max(span, sharp * 0.25) - 0.2, 0) * 0.8, 1)
             part.values[i] = max(behind, before)
             // A second person far behind is not kept sharp.
-            if let mask { keep.values[i] = mask.values[i] * (1 - smooth(0.4, 0.75, max((sharp - depth.values[i]) / span, before))) }
+            // Slowly, because one near face can also reach far back.
+            if let mask, let around {
+                let stays = 1 - smooth(0.4, 0.95, max((sharp - depth.values[i]) / span, before))
+                keep.values[i] = mask.values[i] * stays
+                hold.values[i] = min(around.values[i] * 4, 1) * stays
+            }
         }
         let ratio = (sharp - far) / max(abs(sharp), 0.0001)
-        return Plan(part: part.boxed(2), keep: keep, strength: min(max(ratio / 0.35, mask == nil ? 0.15 : 0.4), 1))
+        return Plan(part: part.boxed(2), keep: keep, hold: hold, strength: min(max(ratio / 0.35, mask == nil ? 0.15 : 0.4), 1))
     }
 
     /// Follows the edges in the photo, for hair and leaves.
@@ -260,7 +270,7 @@ enum PortraitBlur {
 
     /// Real blur circles, larger where the distance is larger. The subject gives no colour to the background.
     /// Returns colour times amount, and the amount.
-    static func blurred(_ bytes: UnsafePointer<SIMD4<UInt8>>, _ part: Grid, keep: Grid, most: Float) -> [SIMD4<Float>] {
+    static func blurred(_ bytes: UnsafePointer<SIMD4<UInt8>>, _ part: Grid, keep: Grid, hold: Grid, most: Float) -> [SIMD4<Float>] {
         let w = part.width, h = part.height, line = w + 1
         let light = (0..<256).map { v -> Float in
             let x = Float(v) / 255
@@ -270,7 +280,6 @@ enum PortraitBlur {
             let x = (Float(v) / 4096) * (Float(v) / 4096)
             return x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 1 / 2.4) - 0.055
         }
-        let wide = keep.boxed(max(w, h) / 500)
         // Sums along each row, so a circle needs only its two ends per row.
         var sums = [SIMD4<Float>](repeating: .zero, count: line * h)
         var out = [SIMD4<Float>](repeating: .zero, count: w * h)
@@ -282,7 +291,7 @@ enum PortraitBlur {
                     let i = y * w + x, c = bytes[i]
                     let rgb = SIMD3(light[Int(c.x)], light[Int(c.y)], light[Int(c.z)])
                     // What is sharp must not leak out. Lamps and sparkles get stronger circles.
-                    var weight = max(1 - min(wide.values[i] * 4, 1), 0) * smooth(0.02, 0.3, part.values[i])
+                    var weight = (1 - hold.values[i]) * smooth(0.02, 0.3, part.values[i])
                     weight *= 1 + 3 * smooth(0.75, 1, rgb.max())
                     weight += 0.0005
                     sum += SIMD4(rgb * weight, weight)

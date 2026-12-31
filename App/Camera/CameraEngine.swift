@@ -1947,7 +1947,10 @@ final class CameraEngine: NSObject, ObservableObject {
                                                repair: repairs ? repair : nil)
                 Diagnostics.shared.note(String(format: "photo finished in %.1f s, fix %@, enhance %@", Date().timeIntervalSince(began),
                                                repairs ? "on" : "off", repair?.enhance == true ? "on" : "off"))
-                if isPortrait { Diagnostics.shared.note(PortraitBlur.note) }
+                if isPortrait {
+                    Diagnostics.shared.note(PortraitBlur.note)
+                    if PortraitBlur.foundNothing { DispatchQueue.main.async { self.message = "Nothing to keep sharp was found. Saved without blur." } }
+                }
                 self.savePhoto(graded ?? data, lutFailed: graded == nil)
             }
         }
@@ -2086,10 +2089,13 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     #if targetEnvironment(simulator)
-    func fakePhotoMode() {
-        mode = .photo
+    func fakePhotoMode(_ value: CameraMode = .photo) {
+        mode = value
+        lens = value == .portrait ? .wide2x : .wide
+        updateLenses()
         message = nil
-        ai?.fakeWork()
+        if value == .photo { ai?.fakeWork() }
+        isMacro = value == .photo
     }
 
     func fakeShot() {
