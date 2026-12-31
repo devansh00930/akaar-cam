@@ -20,7 +20,7 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 ### Next steps
 
 1. For a new version: download `AkaarCam.ipa` from the newest release and run `tools/patch_ipa.py` on it.
-2. Install with Sideloadly on his PC: iPhone on cable, choose the new IPA, he signs in, Start. Free Apple ID: the app runs 7 days, then install again. Each install ends 7 days later.
+2. Install with Sideloadly on his PC: iPhone on cable, choose the new IPA, he signs in, Start. Free Apple ID: the app runs 7 days, then install again.
 3. Ask him to test 2.2: take 2 or 3 photos, lock the phone at once, look into Photos after 2 minutes. Then ask him to send Settings > Send problem report. Lines starting with `AI` show the time per photo and what was recognised. Time and memory on the phone are not known yet. On the build Mac (CPU only) one 12 MP photo took about 63 s and roughly 900 MB on top.
 4. 2.0 was never confirmed by him either: colour of Simple video (was yellow in 1.9) and brightness of Log photos.
 
@@ -46,7 +46,7 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 - `App/Render`: Metal frames, LUT, `PhotoGrader` (LUT, edits, HEIC with HDR layer), `LogPhoto`.
 - `App/AI/PhotoBrain.swift`: Apple Vision, subject, faces, text.
 - `App/AI/AIFinisher.swift`: order is look, spots and haze, colour cube, then detail in tiles of 512 with margin 16 (step 480), blended and coloured per tile.
-- `App/AI/AIQueue.swift`: photos are stored in Application Support first, one at a time, paused in the background, after two crashes the original is saved.
+- `App/AI/AIQueue.swift`: photos are stored in Application Support first, one at a time, goes on in the background while iOS gives time, after three crashes the original is saved.
 - `App/Resources/Shaders.txt`: Metal code, compiled when the app starts. Uniform structs must match the Swift ones.
 - `tools/ai`: scripts that made the Core ML models.
 
