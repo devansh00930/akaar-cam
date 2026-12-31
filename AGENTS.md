@@ -45,7 +45,7 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 - `App/Fix`: Spot Fix (gain map per lens), measured haze (`hazePart`), Enhance (`PhotoFixer`, works in strips).
 - `App/Render`: Metal frames, LUT, `PhotoGrader` (LUT, edits, HEIC with HDR layer), `LogPhoto`.
 - `App/AI/PhotoBrain.swift`: Apple Vision, subject, faces, text.
-- `App/AI/AIFinisher.swift`: order is look, spots and haze, colour cube, then detail in tiles of 512 with margin 16 (step 480), blended and coloured per tile.
+- `App/AI/AIFinisher.swift`: order is look, spots and haze, colour cube, then detail in tiles of 512 with margin 16 (step 480), blended and coloured per tile. Fast mode runs the detail model on at most 12 important tiles (`tileLimit`); the rest gets a fast upscale. Problem report has an `AI steps:` line with time per step.
 - `App/AI/AIQueue.swift`: photos are stored in Application Support first, one at a time, goes on in the background while iOS gives time, after three crashes the original is saved.
 - `App/Resources/Shaders.txt`: Metal code, compiled when the app starts. Uniform structs must match the Swift ones.
 - `tools/ai`: scripts that made the Core ML models.
