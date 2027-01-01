@@ -185,6 +185,10 @@ do {
     let glareBefore = at(before, 900, 880), glareAfter = at(after, 900, 880), cornerBefore = at(before, 1850, 1000), cornerAfter = at(after, 1850, 1000)
     let skyBefore = at(before, 100, 60), skyAfter = at(after, 100, 60), roofAfter = at(after, 400, 790, 12), nearRoof = at(after, 400, 740, 12)
     print("AI TEST touch: glare", glareBefore.y, glareAfter.y, "corner", cornerBefore.y, cornerAfter.y, "sky", skyBefore, skyAfter, "roof", roofAfter, nearRoof)
+    let mortar = at(after, 1750, 1100, 12), disc = at(after, 920, 575, 30)
+    print("AI TEST touch: grey wall", mortar, "sun", disc)
+    if mortar.y > mortar.x + 0.07 || mortar.z > mortar.x + 0.08 { fail("the grey wall got a colour") }
+    if disc.min() < 0.97 { fail("the sun is grey") }
     if glareAfter.y > glareBefore.y * 0.75 { fail("the glare stays") }
     if cornerAfter.y < cornerBefore.y * 0.95 { fail("the dark wall got darker") }
     if skyAfter.y > skyBefore.y * 0.9 || skyAfter.z - skyAfter.x < skyBefore.z - skyBefore.x { fail("the sky is not deeper") }

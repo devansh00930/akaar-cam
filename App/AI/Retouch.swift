@@ -135,13 +135,24 @@ struct Retouch {
         // The glare lies over the walls like thin fog, thicker near the sun. The darkest points around each place show how thick.
         let solid = sky.boxed(1).map { $0 < 0.01 ? 1 : 0 }
         let amountOf = soft(solid, 22)
-        var fog = [Grid](repeating: Grid(w, h), count: 3)
-        for channel in 0..<3 {
+        var fog = (0..<3).map { channel -> Grid in
             var dark = Grid(w, h, 1)
             for i in photo.indices where solid.values[i] > 0 { dark.values[i] = photo[i][channel] }
             dark = lowest(dark, 4)
             for i in dark.values.indices where dark.values[i] > 0.99 || solid.values[i] == 0 { dark.values[i] = 0 }
-            fog[channel] = soft(dark, 22).with(amountOf) { min($0 / max($1, 0.02), 1) * 0.72 * k }
+            return soft(dark, 22).with(amountOf) { min($0 / max($1, 0.02), 1) * 0.72 * k }
+        }
+        // Red bricks have little green and blue in their dark points, and then grey walls would turn green.
+        // What was not greener or bluer than red before must not be it afterwards. Real grass stays green.
+        func usual(_ value: (Int) -> Float) -> Grid {
+            var g = Grid(w, h)
+            for i in photo.indices where solid.values[i] > 0 { g.values[i] = value(i) }
+            return soft(g, 12).with(soft(solid, 12)) { $0 / max($1, 0.02) }
+        }
+        for channel in 1..<3 {
+            let before = usual { photo[$0][channel] - photo[$0].x }
+            let now = usual { max(photo[$0][channel] - fog[channel].values[$0], 0) - max(photo[$0].x - fog[0].values[$0], 0) }
+            fog[channel] = fog[channel].with(now.with(before) { max($0 - max($1, 0), 0) * 0.9 }) { $0 + $1 }
         }
 
         var work = light
@@ -170,7 +181,7 @@ struct Retouch {
                 f0[i] = SIMD4(mask.a.values[i], mask.b.values[i], base.a.values[i], base.b.values[i])
                 f1[i] = SIMD4(fog[0].values[i], fog[1].values[i], fog[2].values[i], 1 - 0.14 * k * smooth(0.55, 1, corner))
                 let colder = k * deep * far * (0.4 + 0.6 * up)
-                let darker: Float = 0.30 * far * (0.55 + 0.45 * up) + 0.07 * smooth(0.03, 0.12, d)
+                let darker: Float = 0.25 * far * (0.55 + 0.45 * up) + 0.07 * smooth(0.03, 0.12, d)
                 f2[i] = SIMD4(-0.030 * colder, -0.004 * colder, 0.034 * colder, 1 - k * darker)
                 let ring: Float = expf(-powf(d / 0.19, 2)), band: Float = 0.55 * low * expf(-powf(d / 0.5, 2))
                 let glow: Float = 0.09 * expf(-powf(d / 0.22, 2))
@@ -305,6 +316,7 @@ struct Retouch {
     @inline(__always) private func sunny(_ c: SIMD3<Float>, _ f0: SIMD4<Float>, _ f1: SIMD4<Float>, _ f2: SIMD4<Float>, _ f3: SIMD4<Float>,
                                          _ gains: UnsafeBufferPointer<Float>) -> SIMD3<Float> {
         let l = Retouch.level(c), sky = Retouch.smooth(0.08, 0.92, f0.x * l + f0.y)
+        let white = Retouch.smooth(0.90, 0.98, l)           // the sun itself stays as it is
         var out = SIMD3<Float>.zero
         if sky < 0.999 {
             let clear = (c - SIMD3(f1.x, f1.y, f1.z)).clamped(lowerBound: .zero, upperBound: .one)
@@ -324,10 +336,11 @@ struct Retouch {
             var made = Retouch.relight(c, l, new, 0.7)
             let now = Retouch.level(made)
             made = SIMD3(repeating: now) + (made - SIMD3(repeating: now)) * f3.z + SIMD3(f2.x, f2.y, f2.z)
-            made += SIMD3(0.070, 0.006, -0.115) * (f3.x * (1 - Retouch.smooth(0.93, 0.99, l)))       // the sun itself stays white
+            made += SIMD3(0.070, 0.006, -0.115) * f3.x
+            made += (c - made) * white
             out += made * sky
         }
-        return out * f1.w
+        return out * (f1.w + (1 - f1.w) * white)
     }
 
     @inline(__always) private func blooming(_ c: SIMD3<Float>, _ f0: SIMD4<Float>, _ f1: SIMD4<Float>) -> SIMD3<Float> {

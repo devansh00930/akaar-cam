@@ -66,3 +66,12 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 - Do not lock white balance and exposure when Simple recording starts, the video turns yellow.
 - Stabilization is off on a lens whose spots are being fixed, because the spots would move.
 - Log stays flat: Enhance only adds detail there.
+
+## Version 2.4 (1 January 2027)
+
+- `App/AI/Retouch.swift`: the last touch on the finished pixels. `sun`: finds the sun and the sky on a 256 px copy, takes glare off the walls, opens them, deepens the sky, gold only as far as the light is already golden. `bloom`: texture in pale petals and a soft vignette for flowers and food. Tried on the user's own four photos; a fog colour taken from the sky made real walls green, so each colour is measured alone.
+- `AIFinisher.closer`: brings shadows, greens and pale tones back to the camera's photo. Measured against iPhone photos of the same scene. Do not remove it: without it shadows turn black and leaves too green.
+- Focus: a tap focuses once and holds until the scene changes. A long press locks after focus and exposure have really finished (`holdWhenSharp`), and also stops lens switching.
+- Live picture: photo modes drop late frames and use screen-size frames, the preview draws each new frame once at up to 60 checks a second, status values publish only real changes.
+- Background: AIQueue reports progress every second (`startPulse`), waits for the open app when under 500 MB are free, and Portrait blurs in place. The problem report shows MB free, live fps and how the long time ended.
+- Not proven on the iPhone yet: focus lock, live picture speed, the long background task.
