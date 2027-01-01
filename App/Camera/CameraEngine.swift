@@ -161,6 +161,9 @@ final class CameraEngine: NSObject, ObservableObject {
     private let lock = NSLock()
     private var frame: FrameSource?
     private var backdrop: Backdrop?
+    private var frameCount = 0
+    private var speedStart = Date.distantPast              // dataQueue
+    private var speedFrames = 0                            // dataQueue
     private var frameFix = LensFix()  // the fix that belongs to `frame`
     private var fix = LensFix()       // the fix for new frames, still without the haze picture
     private var lastBehind = Date.distantPast
@@ -255,6 +258,7 @@ final class CameraEngine: NSObject, ObservableObject {
         }
 
         let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(sceneChanged), name: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil)
         center.addObserver(self, selector: #selector(sessionInterrupted),
                            name: Notification.Name("AVCaptureSessionWasInterruptedNotification"), object: session)
         center.addObserver(self, selector: #selector(sessionFailed),
@@ -1060,11 +1064,21 @@ final class CameraEngine: NSObject, ObservableObject {
         applyFormat()
     }
 
-    private func setPixels(_ type: OSType, lens: Lens) throws {
+    private func setPixels(_ type: OSType, lens: Lens, isPreview: Bool = false) throws {
         guard videoOutput.availableVideoPixelFormatTypes.contains(type) else {
             throw CameraError.noLogFormat(lens.rawValue)
         }
         videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: Int(type)]
+        // Photo modes only show these frames: a late one is dropped, and they have the size of the screen.
+        // A recording needs every frame in full size.
+        videoOutput.alwaysDiscardsLateVideoFrames = isPreview
+        if isPreview {
+            videoOutput.automaticallyConfiguresOutputBufferDimensions = false
+            videoOutput.deliversPreviewSizedOutputBuffers = true
+        } else if !videoOutput.automaticallyConfiguresOutputBufferDimensions {
+            videoOutput.deliversPreviewSizedOutputBuffers = false
+            videoOutput.automaticallyConfiguresOutputBufferDimensions = true
+        }
     }
 
     /// Call with the device locked.
@@ -1148,7 +1162,7 @@ final class CameraEngine: NSObject, ObservableObject {
             photoOutput.maxPhotoQualityPrioritization = .quality
             setFastCapture(false, zeroLag: true)
         }
-        try setPixels(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, lens: lens)
+        try setPixels(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, lens: lens, isPreview: true)
         try editDevice(device) {
             setZoom(device, lens: lens)
             // The wide colours of the iPhone. In sRGB strong red and green get cut off.
@@ -1367,6 +1381,7 @@ final class CameraEngine: NSObject, ObservableObject {
         if value {
             tapPoint = nil
             withDevice { device in
+                device.isSubjectAreaChangeMonitoringEnabled = false
                 if device.isFocusPointOfInterestSupported {
                     device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
                 }
@@ -1397,9 +1412,12 @@ final class CameraEngine: NSObject, ObservableObject {
         let sensorPoint = CGPoint(x: point.y, y: 1 - x)
         tapPoint = lens == .front ? nil : SIMD2(Float(sensorPoint.x), Float(sensorPoint.y))
         withDevice { device in
-            if autoFocus, device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.continuousAutoFocus) {
+            // Focuses once and then stays there. It starts to search again only when the scene changes a lot.
+            let once = device.isFocusModeSupported(.autoFocus)
+            if autoFocus, device.isFocusPointOfInterestSupported, once || device.isFocusModeSupported(.continuousAutoFocus) {
                 device.focusPointOfInterest = sensorPoint
-                device.focusMode = .continuousAutoFocus
+                device.focusMode = once ? .autoFocus : .continuousAutoFocus
+                device.isSubjectAreaChangeMonitoringEnabled = once
             }
             if exposureMode == .auto, !(isRecording && locksTake), device.isExposurePointOfInterestSupported,
                device.isExposureModeSupported(.continuousAutoExposure) {
@@ -1413,13 +1431,44 @@ final class CameraEngine: NSObject, ObservableObject {
     func lockFocus(at point: CGPoint) {
         focus(at: point)
         lockCount += 1
-        let count = lockCount
         isLocked = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-            guard count == self.lockCount, self.isLocked else { return }
-            self.withDevice { device in
+        withDevice { $0.isSubjectAreaChangeMonitoringEnabled = false }
+        holdWhenSharp(lockCount, since: Date())
+    }
+
+    /// The camera needs a different time for each scene. Locking in the middle of its search would hold a blurred picture.
+    private func holdWhenSharp(_ count: Int, since start: Date) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self, count == lockCount, isLocked, let device else { return }
+            let waited = Date().timeIntervalSince(start)
+            if waited < 0.3 || (waited < 3 && (device.isAdjustingFocus || device.isAdjustingExposure)) {
+                return holdWhenSharp(count, since: start)
+            }
+            withDevice { device in
                 if self.autoFocus, device.isFocusModeSupported(.locked) { device.focusMode = .locked }
                 if self.exposureMode == .auto, device.isExposureModeSupported(.locked) { device.exposureMode = .locked }
+                // Another lens would have its own focus.
+                if device.isVirtualDevice, device.primaryConstituentDeviceSwitchingBehavior != .unsupported {
+                    device.setPrimaryConstituentDeviceSwitchingBehavior(.locked, restrictedSwitchingBehaviorConditions: [])
+                }
+            }
+            Diagnostics.shared.note(String(format: "focus locked after %.1f s at %.2f, mode %d", waited, device.lensPosition, device.focusMode.rawValue))
+        }
+    }
+
+    /// The scene after a tap is a different one now, so the camera looks for focus by itself again. A lock stays.
+    @objc private func sceneChanged(_ note: Notification) {
+        DispatchQueue.main.async { [self] in
+            guard !isLocked, autoFocus, tapPoint != nil || lens == .front, (note.object as? AVCaptureDevice) == device else { return }
+            tapPoint = nil
+            withDevice { device in
+                device.isSubjectAreaChangeMonitoringEnabled = false
+                let middle = CGPoint(x: 0.5, y: 0.5)
+                if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = middle }
+                if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
+                guard exposureMode == .auto, !(isRecording && locksTake) else { return }
+                if device.isExposurePointOfInterestSupported { device.exposurePointOfInterest = middle }
+                if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
             }
         }
     }
@@ -1430,6 +1479,9 @@ final class CameraEngine: NSObject, ObservableObject {
         guard isLocked else { return }
         isLocked = false
         withDevice { device in
+            if device.isVirtualDevice, device.primaryConstituentDeviceSwitchingBehavior == .locked {
+                device.setPrimaryConstituentDeviceSwitchingBehavior(.auto, restrictedSwitchingBehaviorConditions: [])
+            }
             if autoFocus, device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
             if exposureMode == .auto, !(isRecording && locksTake),
                device.isExposureModeSupported(.continuousAutoExposure) {
@@ -1606,6 +1658,13 @@ final class CameraEngine: NSObject, ObservableObject {
         aids.zebra = showZebra ? clipLevel : 0
         aids.peaking = showPeaking
         lock.unlock()
+    }
+
+    /// Goes up with every new camera frame.
+    var frameNumber: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return frameCount
     }
 
     func latestFrame() -> (source: FrameSource, backdrop: Backdrop?, fix: LensFix, look: LookState, aids: PreviewAids)? {
@@ -2029,7 +2088,9 @@ final class CameraEngine: NSObject, ObservableObject {
         }
 
         if let channel = audioOutput.connection(with: .audio)?.audioChannels.first {
-            audioLevel = min(max((channel.averagePowerLevel + 50) / 50, 0), 1)
+            // Each published value draws the whole screen again, so only real changes count from here on.
+            let level = mode == .video ? min(max((channel.averagePowerLevel + 50) / 50, 0), 1) : 0
+            if abs(level - audioLevel) > 0.02 { audioLevel = level }
         }
         if showHistogram, statusTicks % 2 == 0 {
             sampleScene { scene in
@@ -2058,11 +2119,13 @@ final class CameraEngine: NSObject, ObservableObject {
             }
         }
         if exposureMode == .auto {
-            iso = min(max(device.iso, isoRange.lowerBound), isoRange.upperBound)
+            let value = min(max(device.iso, isoRange.lowerBound), isoRange.upperBound)
+            if abs(log2(max(value, 1) / max(iso, 1))) > 0.08 { iso = value }
             let seconds = device.exposureDuration.seconds
             if seconds > 0 {
                 let speed = 1 / seconds
-                shutter = shutterSpeeds.min { abs(Double($0) - speed) < abs(Double($1) - speed) } ?? 50
+                let near = shutterSpeeds.min { abs(Double($0) - speed) < abs(Double($1) - speed) } ?? 50
+                if near != shutter { shutter = near }
             }
         }
         if autoWhiteBalance {
@@ -2071,10 +2134,11 @@ final class CameraEngine: NSObject, ObservableObject {
             // The conversion crashes on values outside 1...max.
             if [gains.redGain, gains.greenGain, gains.blueGain].allSatisfy({ $0 >= 1 && $0 <= limit }) {
                 let value = device.temperatureAndTintValues(for: gains).temperature
-                kelvin = min(max(value, 2500), 9000)
+                let new = min(max(value, 2500), 9000)
+                if abs(new - kelvin) > 60 { kelvin = new }
             }
         }
-        if autoFocus { focusPosition = device.lensPosition }
+        if autoFocus, abs(focusPosition - device.lensPosition) > 0.015 { focusPosition = device.lensPosition }
     }
 
     private func updateStorage() {
@@ -2155,6 +2219,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
                 let part = wallMeter.progress
                 DispatchQueue.main.async { if case .measuring = self.calibration { self.calibration = .measuring(part) } }
             }
+            measureSpeed(buffer)
             let fix = completeFix(for: source)
             var behind: Backdrop?
             if blur > 0, !raw {
@@ -2168,6 +2233,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
             }
             lock.lock()
             frame = source
+            frameCount += 1
             frameFix = fix
             backdrop = behind
             lock.unlock()
@@ -2180,6 +2246,19 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
 }
 
 extension CameraEngine {
+    /// How smooth the live picture is, for the problem report. Runs on dataQueue.
+    private func measureSpeed(_ buffer: CVPixelBuffer) {
+        speedFrames += 1
+        let time = Date().timeIntervalSince(speedStart)
+        guard time > 15 else { return }
+        if time < 20 {
+            Diagnostics.shared.note(String(format: "live picture %.1f fps, %d x %d, waiting jobs %d", Double(speedFrames) / time,
+                                           CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), processor?.unfinished ?? 0))
+        }
+        speedStart = Date()
+        speedFrames = 0
+    }
+
     /// Adds the haze of this frame to the fix. Runs on dataQueue.
     private func completeFix(for source: FrameSource) -> LensFix {
         let behind = processor?.isBehind == true
@@ -2231,6 +2310,7 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
             let fix = completeFix(for: .log(picture))
             lock.lock()
             frame = .log(picture)
+            frameCount += 1
             frameFix = fix
             backdrop = nil
             let look = self.look

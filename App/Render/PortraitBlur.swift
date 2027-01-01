@@ -98,8 +98,10 @@ enum PortraitBlur {
     // MARK: The whole job
 
     /// `picture` is upright, `original` the file from the camera with the depth in it.
+    /// `own` are the pixels of `picture` when they may be changed in place. A copy of 48 MP would need 190 MB more.
     /// `focus` is where the user tapped, 0...1 on the picture as the sensor sees it. nil when there is nothing to tell apart.
-    static func apply(_ picture: CGImage, original: Data, stop: Float, focus: SIMD2<Float>?, avoidsGraphics: Bool) -> CGImage? {
+    static func apply(_ picture: CGImage, original: Data, stop: Float, focus: SIMD2<Float>?, avoidsGraphics: Bool,
+                      into own: UnsafeMutableRawPointer? = nil) -> CGImage? {
         let width = picture.width, height = picture.height, row = width * 4
         guard stop > 0, width > 64, height > 64, let space = picture.colorSpace else { return nil }
         let info = CGImageAlphaInfo.noneSkipLast.rawValue
@@ -133,12 +135,15 @@ enum PortraitBlur {
         let soft = blurred(bytes, plan.part, keep: plan.keep, hold: plan.hold, most: most)
 
         // Over the photo in full size
-        guard let pixels = malloc(row * height) else { return nil }
-        let data = Data(bytesNoCopy: pixels, count: row * height, deallocator: .free)
-        guard let full = CGContext(data: pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: row, space: space, bitmapInfo: info) else { return nil }
-        full.interpolationQuality = .none
-        full.setBlendMode(.copy)
-        full.draw(picture, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let isOwn = own != nil && picture.bytesPerRow == row
+        guard let pixels = isOwn ? own : malloc(row * height) else { return nil }
+        let data = isOwn ? Data() : Data(bytesNoCopy: pixels, count: row * height, deallocator: .free)
+        if !isOwn {
+            guard let full = CGContext(data: pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: row, space: space, bitmapInfo: info) else { return nil }
+            full.interpolationQuality = .none
+            full.setBlendMode(.copy)
+            full.draw(picture, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
         let out = pixels.assumingMemoryBound(to: SIMD4<UInt8>.self)
         let stepX = Float(w) / Float(width), stepY = Float(h) / Float(height)
         soft.withUnsafeBufferPointer { soft in
@@ -162,6 +167,7 @@ enum PortraitBlur {
                 }
             }
         }
+        if isOwn { return picture }
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
         return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row, space: space,
                        bitmapInfo: CGBitmapInfo(rawValue: info), provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)

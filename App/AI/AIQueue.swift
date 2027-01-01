@@ -2,6 +2,7 @@ import Foundation
 import Metal
 import Photos
 import UIKit
+import os
 
 /// Finishes photos one after another, while the camera is already free for the next one.
 /// Every photo is stored first, so none is lost when the app is closed.
@@ -45,6 +46,10 @@ final class AIQueue: ObservableObject {
     private var longName: String?                                   // main, asked for or running
     private var finishedInLong = 0
     private var lastProgress = Date.distantPast
+    private var photoStart = Date()                                 // main
+    private var photoPart = 0.0                                     // main, never goes back
+    private var pulse: Timer?                                       // main
+    private var usual = 12.0                                        // main, seconds for a photo, learned from the last ones
     private let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("AIQueue", isDirectory: true)
 
@@ -92,11 +97,14 @@ final class AIQueue: ObservableObject {
             report(0)
             self.work()
         }, expired: { [weak self] work in
+            // iOS writes "Task failed" below this. The photo itself is safe.
+            work.setTitle("Photo is safe", subtitle: "Open Akaar Cam to finish it")
             work.finish(false)
             guard let self, longName == name else { return }
             long = nil
             longName = nil
-            Diagnostics.shared.note("iOS ended the long time")
+            Diagnostics.shared.note(String(format: "iOS ended the long time, %.0f s into a photo, %.0f %% done, %d MB free", Date().timeIntervalSince(photoStart),
+                                           photoPart * 100, Int(os_proc_available_memory() / 1_000_000)))
             if UIApplication.shared.applicationState == .background, background == .invalid { setPaused(true) }
         })
         if let problem {
@@ -130,8 +138,23 @@ final class AIQueue: ObservableObject {
 
     /// 0...1 of the photo in work
     private func report(_ part: Double) {
-        long?.setDone(Int64((Double(finishedInLong) + part) * 1000), of: Int64((finishedInLong + max(jobs.count, 1)) * 1000))
+        photoPart = max(photoPart, min(part, 1))
+        long?.setDone(Int64((Double(finishedInLong) + photoPart) * 1000), of: Int64((finishedInLong + max(jobs.count, 1)) * 1000))
         long?.setTitle("AI Enhance", subtitle: subtitle)
+    }
+
+    /// iOS stops a task that reports nothing for a while, and looking, blur and saving have no steps of their own.
+    /// So the time also counts: after the usual time of a photo about two thirds are done.
+    private func startPulse() {
+        guard pulse == nil else { return }
+        pulse = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
+            guard let self, isWorking else {
+                timer.invalidate()
+                self?.pulse = nil
+                return
+            }
+            report(0.97 * (1 - exp(-Date().timeIntervalSince(photoStart) / usual)))
+        }
     }
 
     /// Called for each tile, on the AI queue.
@@ -227,6 +250,9 @@ final class AIQueue: ObservableObject {
         guard let job = jobs.first else { return giveBackTime() }
         guard !isPaused else { return }
         isWorking = true
+        photoStart = Date()
+        photoPart = 0
+        startPulse()
         askForTime()
         let file = folder.appendingPathComponent(job.name + ".photo")
         queue.async { [self] in
@@ -235,6 +261,16 @@ final class AIQueue: ObservableObject {
             let marker = folder.appendingPathComponent(job.name + ".try")
             let tries = (try? Data(contentsOf: marker))?.count ?? 0
             if tries >= 3 { return save(data, job, "AI did not work, original saved") }
+            // In a closed app iOS gives less memory. Starting without enough of it would only end in a crash.
+            if DispatchQueue.main.sync(execute: { UIApplication.shared.applicationState == .background }), (1..<500_000_000).contains(os_proc_available_memory()) {
+                Diagnostics.shared.note("AI waits for the open app, \(os_proc_available_memory() / 1_000_000) MB free")
+                setPaused(true)
+                return DispatchQueue.main.async {
+                    self.isWorking = false
+                    self.giveBackTime()
+                    if UIApplication.shared.applicationState != .background { self.opened() }
+                }
+            }
             try? Data(count: tries + 1).write(to: marker)
             let began = Date()
             do {
@@ -294,6 +330,7 @@ final class AIQueue: ObservableObject {
             remove(job.name)
             jobs.removeAll { $0.name == job.name }
             finishedInLong += 1
+            usual = min(max(usual * 0.5 + Date().timeIntervalSince(photoStart) * 0.5, 4), 90)
         }
         waiting = jobs.count
         show(text)

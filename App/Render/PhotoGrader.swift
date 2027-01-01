@@ -63,7 +63,8 @@ enum PhotoGrader {
     /// Edits, LUT and writing for an upright picture. `original` gives the HDR layer.
     /// `finished` are the same pixels in Display P3. They are used directly when there is nothing left to do.
     static func finish(_ image: CIImage, finished: CGImage? = nil, original: Data, properties: [String: Any], table: LUTTable?, strength: Float,
-                       effects: PhotoEffects, quality: Double = 0.95, context given: CIContext? = nil) -> Data? {
+                       effects: PhotoEffects, quality: Double = 0.95, context given: CIContext? = nil,
+                       pixels: UnsafeMutableRawPointer? = nil) -> Data? {
         // A given context works without the graphics chip.
         let context = given ?? shared
         guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
@@ -90,7 +91,7 @@ enum PhotoGrader {
         let isDone = finished != nil && table == nil && effects.isEmpty
         guard var picture = isDone ? finished : render(output, extent: image.extent.integral, space: target, context: context) else { return nil }
         context.clearCaches()
-        if effects.stop > 0, let soft = PortraitBlur.apply(picture, original: original, stop: effects.stop, focus: effects.focus, avoidsGraphics: given != nil) {
+        if effects.stop > 0, let soft = PortraitBlur.apply(picture, original: original, stop: effects.stop, focus: effects.focus, avoidsGraphics: given != nil, into: isDone ? pixels : nil) {
             picture = soft
         }
         // The HDR layer makes bright parts glow on the iPhone screen. It only fits a photo that still looks the same.

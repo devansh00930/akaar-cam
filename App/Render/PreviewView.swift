@@ -17,7 +17,7 @@ struct PreviewView: UIViewRepresentable {
         let view = MTKView(frame: .zero, device: engine.processor?.device)
         view.colorPixelFormat = FrameProcessor.previewPixelFormat
         view.framebufferOnly = true
-        view.preferredFramesPerSecond = 30
+        view.preferredFramesPerSecond = 60
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         // Same colour space as the recorded file, so preview and clip match.
         (view.layer as? CAMetalLayer)?.colorspace = CGColorSpace(name: CGColorSpace.itur_709)
@@ -43,6 +43,8 @@ struct PreviewView: UIViewRepresentable {
         private let engine: CameraEngine
         var onTouch: ((CGPoint, Bool) -> Void)?
         private var startZoom: CGFloat = 1
+        private var shown = -1
+        private var shownAt = Date.distantPast
 
         init(engine: CameraEngine) {
             self.engine = engine
@@ -64,7 +66,7 @@ struct PreviewView: UIViewRepresentable {
         /// While the phone is hot or late, the preview draws fewer and smaller frames. The recording keeps its size.
         private func adapt(_ view: MTKView) {
             let strained = engine.isStrained
-            let rate = strained ? 15 : 30, scale = strained ? UIScreen.main.scale / 2 : UIScreen.main.scale
+            let rate = strained ? 30 : 60, scale = strained ? UIScreen.main.scale / 2 : UIScreen.main.scale
             if view.preferredFramesPerSecond != rate { view.preferredFramesPerSecond = rate }
             if view.contentScaleFactor != scale { view.contentScaleFactor = scale }
         }
@@ -73,6 +75,11 @@ struct PreviewView: UIViewRepresentable {
 
         func draw(in view: MTKView) {
             adapt(view)
+            // Looks for a new camera frame 60 times a second, so each one is on the screen at once. The same frame is not drawn twice.
+            let number = engine.frameNumber
+            guard number != shown || Date().timeIntervalSince(shownAt) > 0.2 else { return }
+            shown = number
+            shownAt = Date()
             guard let processor = engine.processor,
                   let frame = engine.latestFrame(),
                   let pass = view.currentRenderPassDescriptor,

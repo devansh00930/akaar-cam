@@ -37,6 +37,7 @@ final class BackdropMaker {
     private var small: CVPixelBuffer?
     private let lock = NSLock()
     private var searching = false
+    private var searchedAt = Date.distantPast
     private var session = 0
     private var latest: (mask: MTLTexture, turn: Int, hasPerson: Bool)?
 
@@ -113,8 +114,11 @@ final class BackdropMaker {
     /// Starts a new search when the last one is done.
     private func search(_ y: MTLTexture, _ c: MTLTexture, keep: Any, eightBit: Bool, angle: Int) {
         lock.lock()
-        let busy = searching
-        if !busy { searching = true }
+        let busy = searching || Date().timeIntervalSince(searchedAt) < 0.08      // enough for a person, and the phone stays cool
+        if !busy {
+            searching = true
+            searchedAt = Date()
+        }
         let started = session
         lock.unlock()
         guard !busy else { return }

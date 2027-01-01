@@ -5,6 +5,7 @@ import CoreML
 import CoreVideo
 import Foundation
 import ImageIO
+import os
 
 enum AIError: LocalizedError {
     case missingModel
@@ -89,9 +90,13 @@ final class AIFinisher {
         return try autoreleasepool {
             var clock = Date()
             var timings: [String] = []
+            var free = Int.max          // the least memory left, in MB
             func lap(_ name: String) {
                 let now = Date()
                 timings.append(String(format: "%@ %.1f", name, now.timeIntervalSince(clock)))
+                #if os(iOS)
+                free = min(free, Int(os_proc_available_memory() / 1_000_000))
+                #endif
                 clock = now
             }
             guard let plain = CIImage(data: photo) else { throw AIError.failed }
@@ -131,7 +136,11 @@ final class AIFinisher {
             // keep the shadows open and hold the colour, instead of giving back all the light and washing it out.
             let sun = backlight(smallBefore)
             let hazeBack = giveBack(before: smallBefore, after: smallNow) * (1 - 0.6 * sun)
-            let cube = try toneCube(for: smallNow, insight: insight, stops: hazeBack, strength: table == nil ? insight.subject.tone : 0, sun: sun)
+            var cube = try toneCube(for: smallNow, insight: insight, stops: hazeBack, strength: table == nil ? insight.subject.tone : 0, sun: sun)
+            if table == nil, insight.subject != .document {
+                let made = cube ?? AIFinisher.plainCube
+                cube = closer(made, before: smallPixels(smallBefore, 128), after: smallPixels(smallNow, 128), sun: sun, haze: fixer.lastHaze)
+            }
             let local = sun > 0.03 ? localTone(smallNow, sun: sun) : nil
 
             // 4. Detail. Only the important tiles run the model; the others get a fast upscale.
@@ -140,14 +149,14 @@ final class AIFinisher {
             if isLarge { amount *= 0.7 }
             AIFinisher.step?("colour")
             lap("colour")
-            let (finished, usedTiles) = try makePicture(kept, isLarge: isLarge, model: isNoisy ? "DetailClean" : "DetailSoft", amount: CGFloat(amount),
+            let (finished, pixels, usedTiles) = try makePicture(kept, isLarge: isLarge, model: isNoisy ? "DetailClean" : "DetailSoft", amount: CGFloat(amount),
                                                         insight: insight, cube: cube, local: local, isPaused: isPaused, progress: progress)
             AIFinisher.step?("detail")
             lap("detail \(usedTiles) tiles")
             let picture = CIImage(cgImage: finished)
             if isPaused() { throw AIError.paused }
             guard let data = PhotoGrader.finish(picture, finished: finished, original: photo, properties: plain.properties, table: table, strength: 1,
-                                                effects: effects, quality: 0.9, context: context),
+                                                effects: effects, quality: 0.9, context: context, pixels: pixels),
                   !isPaused() else { throw isPaused() ? AIError.paused : AIError.failed }
             context.clearCaches()
             AIFinisher.step?("write")
@@ -159,7 +168,7 @@ final class AIFinisher {
             let millions = Int((picture.extent.width * picture.extent.height / 1_000_000).rounded())
             words.append("\(millions) MP")
             if effects.stop > 0 { words.append(PortraitBlur.foundNothing ? "no blur, nothing found to keep sharp" : "portrait") }
-            return Result(data: data, summary: words.joined(separator: ", "), insight: insight, steps: timings.joined(separator: ", "))
+            return Result(data: data, summary: words.joined(separator: ", "), insight: insight, steps: timings.joined(separator: ", ") + (free < Int.max ? ", \(free) MB free" : ""))
         }
     }
 
@@ -237,7 +246,7 @@ final class AIFinisher {
     /// Only the important tiles run the model; the others get a fast upscale. Everything after the model is plain arithmetic:
     /// Core Image without the graphics chip is much slower.
     private func makePicture(_ photo: Stored, isLarge: Bool, model name: String, amount: CGFloat, insight: PhotoInsight, cube: [Float]?,
-                             local: LocalTone?, isPaused: () -> Bool, progress: (Double) -> Void) throws -> (CGImage, Int) {
+                             local: LocalTone?, isPaused: () -> Bool, progress: (Double) -> Void) throws -> (CGImage, UnsafeMutableRawPointer, Int) {
         let full = photo.buffer
         var half = full
         if isLarge {
@@ -381,7 +390,7 @@ final class AIFinisher {
               let image = CGImage(width: width * 2, height: height * 2, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row, space: space,
                                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: provider, decode: nil,
                                   shouldInterpolate: true, intent: .defaultIntent) else { throw AIError.failed }
-        return (image, used)
+        return (image, pixels, used)
     }
 
     private static func paint(_ draw: (UnsafePointer<Float>?, LocalTone?, UnsafePointer<Float>?) -> Void,
@@ -768,8 +777,8 @@ final class AIFinisher {
                         // Hard light: the light comes down a little and the colours stay strong. The local map does the rest.
                         c = AIFinisher.brighter(c, -0.42 * sun)
                         let level = max((c * AIFinisher.weights).sum(), 0.001)
-                        c = SIMD3(level + (c.x - level) * (1 + 0.28 * sun), level + (c.y - level) * (1 + 0.28 * sun),
-                                  level + (c.z - level) * (1 + 0.28 * sun))
+                        c = SIMD3(level + (c.x - level) * (1 + 0.08 * sun), level + (c.y - level) * (1 + 0.08 * sun),
+                                  level + (c.z - level) * (1 + 0.08 * sun))
                     }
                     // Shadows may get deeper, but they stay open. In hard sun they may go deeper, like deep blacks in HDR+.
                     // This runs after the sun darkening, so the shadows are not crushed by it.
@@ -797,6 +806,93 @@ final class AIFinisher {
             }
         }
         return values
+    }
+
+    private static let plainCube: [Float] = {
+        let n = cubeSize, k = 1 / Float(n - 1)
+        var values: [Float] = []
+        values.reserveCapacity(n * n * n * 4)
+        for b in 0..<n { for g in 0..<n { for r in 0..<n { values += [Float(r) * k, Float(g) * k, Float(b) * k, 1] } } }
+        return values
+    }()
+
+    /// Brings light and colour back towards the photo from the camera, which Apple has already balanced. Haze removal and the colour
+    /// model together made shadows black, leaves too green and pale petals white. Measured next to the iPhone's photos of the same scene.
+    /// `before` and `after` are the same places without and with the haze removal.
+    func closer(_ cube: [Float], before: [SIMD3<Float>], after: [SIMD3<Float>], sun: Float, haze: Float = 0) -> [Float] {
+        let w = AIFinisher.weights
+        let now = cube.withUnsafeBufferPointer { p in
+            after.map { c -> SIMD3<Float> in
+                let v = AIFinisher.look(up: SIMD4(c, 1), p.baseAddress!)
+                return SIMD3(v.x, v.y, v.z).clamped(lowerBound: .zero, upperBound: .one)
+            }
+        }
+        guard now.count == before.count, now.count > 500 else { return cube }
+        let was = before.map { ($0 * w).sum() }, level = now.map { ($0 * w).sum() }
+        let sortedWas = was.sorted(), sortedNow = level.sorted()
+
+        // Light: shadows open up again, bright parts do not go above the camera's.
+        // Where much haze was taken off, the dark parts of the old photo were partly haze.
+        let open = 0.88 - 0.5 * min(haze, 0.24)
+        var xs: [Float] = [0], ys: [Float] = [0]
+        for part in [0.02, 0.08, 0.18, 0.30, 0.45, 0.60, 0.75, 0.88, 0.96] {
+            let i = Int(part * Double(sortedNow.count - 1)), x = sortedNow[i], y = sortedWas[i]
+            var to = x
+            if part < 0.5 { if x < 0.5 { to = max(x, min(y * open, x * 2.6)) } }
+            else if x > y, y > 0.55 { to = x + (y - x) * 0.6 * (1 - sun) }
+            if x > xs.last! + 0.012 {
+                xs.append(x)
+                ys.append(max(to, ys.last! + 0.006))
+            }
+        }
+        if xs.last! < 0.97 { xs.append(1); ys.append(max(1, ys.last!)) }
+        func curve(_ x: Float) -> Float {
+            guard let i = xs.firstIndex(where: { $0 > x }), i > 0 else { return xs.count > 1 && x < xs.last! ? x : max(x, 0) }
+            return ys[i - 1] + (ys[i] - ys[i - 1]) * (x - xs[i - 1]) / (xs[i] - xs[i - 1])
+        }
+
+        // Colour: how strong it is at each brightness, and no colour cast in the shadows.
+        let steps = 12
+        var strength = [Float?](repeating: nil, count: steps), shift = [SIMD3<Float>](repeating: .zero, count: steps)
+        for s in 0..<steps {
+            let middle = 0.04 + 0.92 * Float(s) / Float(steps - 1)
+            var sum: Float = 0, a: Float = 0, b: Float = 0, move = SIMD3<Float>.zero
+            for i in now.indices where abs(level[i] - middle) < 0.2 {
+                let d = (level[i] - middle) / 0.07, part = exp(-d * d)
+                let mine = now[i] - SIMD3(repeating: level[i]), theirs = before[i] - SIMD3(repeating: was[i])
+                sum += part
+                a += part * (mine * mine).sum().squareRoot()
+                b += part * (theirs * theirs).sum().squareRoot()
+                move += (theirs - mine) * part
+            }
+            guard sum > 12 else { continue }
+            a /= sum
+            b /= sum
+            let k = 1 + ((b * 1.06 + 0.002) / (a + 0.002) - 1) * 0.8
+            strength[s] = min(max(k, 0.65), middle < 0.3 ? 1 : 1.5)
+            shift[s] = move / sum * 0.7 * min(max((0.5 - middle) / 0.2, 0), 1)
+        }
+        let known = strength.indices.filter { strength[$0] != nil }
+        guard !known.isEmpty else { return cube }
+        for s in 0..<steps where strength[s] == nil {
+            let near = known.min { abs($0 - s) < abs($1 - s) }!
+            strength[s] = strength[near]! > 1 && s < 4 ? 1 : strength[near]
+            shift[s] = .zero
+        }
+
+        var out = cube
+        for i in stride(from: 0, to: out.count, by: 4) {
+            let c = SIMD3(out[i], out[i + 1], out[i + 2]), l = (c * w).sum(), new = curve(l)
+            let gain = min(new / max(l, 0.004), 2.6)
+            let at = min(max((l - 0.04) / 0.92, 0), 1) * Float(steps - 1), s = min(Int(at), steps - 2), f = at - Float(s)
+            let k = strength[s]! + (strength[s + 1]! - strength[s]!) * f, move = shift[s] + (shift[s + 1] - shift[s]) * f
+            // Black itself has no colour to shift.
+            var colour = (c - SIMD3(repeating: l)) * k * (1 + (gain - 1) * 0.25) + move * min(l / 0.04, 1)
+            colour -= SIMD3(repeating: (colour * w).sum())
+            let v = SIMD3(repeating: new) + colour
+            for j in 0..<3 { out[i + j] = min(max(v[j], 0), 1) }
+        }
+        return out
     }
 
     /// Keeps the colour model from overdoing it. Measured next to the iPhone's own photos: it made white grey, the sky pale,

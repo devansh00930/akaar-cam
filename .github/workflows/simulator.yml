@@ -34,7 +34,7 @@ jobs:
           echo 'final class Diagnostics { static let shared = Diagnostics(); func note(_ text: String) { print("NOTE", text) } }' > build/run_ai/note.swift
           for m in DetailSoft DetailClean ToneBrain; do xcrun coremlcompiler compile App/Models/$m.mlpackage build/run_ai > /dev/null || echo "error: $m does not compile"; done
           swiftc -O build/run_ai/main.swift $SRC App/AI/AIFinisher.swift build/run_ai/note.swift -o build/run_ai/run && ./build/run_ai/run || echo "error: test ai failed"
-          for n in blur vignette edits load fix_0 fix_1 fix_2 fix_3 fix_4 fix_5 video_0 video_1 video_2 video_3 video_4 video_5 crop_1 crop_2 crop_3 ai_1 ai_2 ai_3 ai_4 ai_5 ai_6 ai_7 ai_8 ai_9; do [ -f build/test/person_$n.jpg ] && { echo "SHOT p_$n BEGIN"; base64 -i build/test/person_$n.jpg | fold -w 200 | sed 's/^/IMG:/'; echo "SHOT p_$n END"; }; done; true
+          for n in blur vignette edits load fix_0 fix_1 fix_2 fix_3 fix_4 fix_5 video_0 video_1 video_2 video_3 video_4 video_5 crop_1 crop_2 crop_3 ai_1 ai_2 ai_3 ai_4 ai_5 ai_6 ai_7 ai_8 ai_9 ai_sun; do [ -f build/test/person_$n.jpg ] && { echo "SHOT p_$n BEGIN"; base64 -i build/test/person_$n.jpg | fold -w 200 | sed 's/^/IMG:/'; echo "SHOT p_$n END"; }; done; true
       - name: Build for the simulator
         run: |
           brew install xcodegen

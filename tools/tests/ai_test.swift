@@ -126,7 +126,7 @@ do {
     if !result.summary.contains("sun") { fail("the sun was not found") }
     if skyAfter.y > skyBefore.y * 0.92 { fail("the sky was not held back") }
     if wallAfter.y < wallBefore.y * 0.75 { fail("the shadows got darkened") }
-    sheet(moved(sunPhoto), after, "ai_7")
+    sheet(moved(sunPhoto), after, "ai_sun")
 }
 
 // Text keeps its letters: the AI must leave it alone. And a grey ramp must have no seams between tiles.
@@ -146,6 +146,27 @@ if let (after, result) = try run("ai_6", jpeg(CIImage(cgImage: canvas.makeImage(
     for x in 40..<2360 { worst = max(worst, abs(line[x + 8].y - line[x - 8].y)) }
     print("AI TEST largest step in the ramp", worst)
     if worst > 0.035 { fail("there are seams between the tiles") }
+}
+
+// Light and colour stay near the photo from the camera: no black shadows, no too strong colours.
+func small(_ image: CIImage) -> [SIMD3<Float>] {
+    let e = image.extent
+    var v = [SIMD4<Float>](repeating: .zero, count: 96 * 72)
+    context.render(moved(image).applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: 72 / e.height, kCIInputAspectRatioKey: (96 / e.width) / (72 / e.height)]),
+                   toBitmap: &v, rowBytes: 96 * 16, bounds: CGRect(x: 0, y: 0, width: 96, height: 72), format: .RGBAf, colorSpace: p3)
+    return v.map { SIMD3($0.x, $0.y, $0.z) }
+}
+for i in 1...5 {
+    guard let image = CIImage(contentsOf: URL(fileURLWithPath: "build/samples/\(i).jpg")) else { continue }
+    let result = try finisher.finish(jpeg(image), fix: LensFix(), table: nil, effects: PhotoEffects())
+    let a = small(image), b = small(CIImage(data: result.data, options: [.applyOrientationProperty: true])!)
+    func level(_ c: SIMD3<Float>) -> Float { 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z }
+    func at(_ list: [SIMD3<Float>], _ p: Double) -> Float { list.map(level).sorted()[Int(Double(list.count - 1) * p)] }
+    func colour(_ list: [SIMD3<Float>]) -> Float { list.map { c in let d = c - SIMD3(repeating: level(c)); return (d * d).sum().squareRoot() }.reduce(0, +) / Float(list.count) }
+    let steps = [0.05, 0.25, 0.5, 0.75, 0.95].map { String(format: "%.2f>%.2f", at(a, $0), at(b, $0)) }.joined(separator: " ")
+    print("AI TEST natural \(i): light", steps, String(format: "colour x %.2f", colour(b) / max(colour(a), 0.001)), result.summary)
+    if at(b, 0.05) < at(a, 0.05) * 0.62 - 0.015 { fail("the shadows are too dark in \(i)") }
+    if colour(b) > colour(a) * 1.3 { fail("the colours are too strong in \(i)") }
 }
 
 // The colour guard: white stays white, a pale sky does not get paler, dark places get no colour of their own.
