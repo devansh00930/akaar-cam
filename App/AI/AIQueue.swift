@@ -21,6 +21,8 @@ final class AIQueue: ObservableObject {
         var spot: Float = 0
         var dehaze: Float = 0
         var effects: [Float] = [0, 0, 0]
+        var stop: Float?            // optional: photos stored by an older version do not have it
+        var focus: [Float]?
     }
 
     private struct Job {
@@ -160,6 +162,8 @@ final class AIQueue: ObservableObject {
                 if ticket.effects.count == 3 {
                     effects = PhotoEffects(sharpen: ticket.effects[0], vignette: ticket.effects[1], blur: ticket.effects[2])
                 }
+                effects.stop = ticket.stop ?? 0
+                if let focus = ticket.focus, focus.count == 2 { effects.focus = SIMD2(focus[0], focus[1]) }
                 if let lens = ticket.lens, ticket.spot > 0, ticket.scale.count == 2, let gain = spotGain?(lens) {
                     fix.gain = gain
                     fix.uniforms.spot = ticket.spot
@@ -176,7 +180,8 @@ final class AIQueue: ObservableObject {
              thumbnail: CGImage? = nil) -> Bool {
         let name = String(format: "%.0f-%@", Date().timeIntervalSince1970 * 1000, String(UUID().uuidString.prefix(6)))
         let ticket = Ticket(lens: lens, scale: [fix.uniforms.scale.x, fix.uniforms.scale.y], spot: fix.gain == nil ? 0 : fix.uniforms.spot,
-                            dehaze: fix.dehaze, effects: [effects.sharpen, effects.vignette, effects.blur])
+                            dehaze: fix.dehaze, effects: [effects.sharpen, effects.vignette, effects.blur],
+                            stop: effects.stop > 0 ? effects.stop : nil, focus: effects.focus.map { [$0.x, $0.y] })
         do {
             // The photo comes last: without it the rest is ignored after a restart.
             if let table { try AIQueue.pack(table).write(to: folder.appendingPathComponent(name + ".lut"), options: .atomic) }
@@ -239,7 +244,7 @@ final class AIQueue: ObservableObject {
                 }
                 Diagnostics.shared.note(String(format: "AI %.1f s, %@: %@ | %@ | %d faces, %d text", Date().timeIntervalSince(began), self.finisher.engineName, result.summary,
                                                result.insight.labels.joined(separator: " "), result.insight.faces.count, result.insight.text.count))
-                Diagnostics.shared.note("AI steps: \(result.steps)")
+                Diagnostics.shared.note("AI steps: \(result.steps)" + (job.effects.stop > 0 ? " | \(PortraitBlur.note)" : ""))
                 save(result.data, job, result.summary)
             } catch AIError.paused {
                 try? FileManager.default.removeItem(at: marker)

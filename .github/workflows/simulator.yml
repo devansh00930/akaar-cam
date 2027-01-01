@@ -23,7 +23,7 @@ jobs:
       - name: Check shaders, person mask and photo edits
         run: |
           swift tools/check_shaders.swift App/Resources/Shaders.txt
-          SRC="App/AI/PhotoBrain.swift App/Render/FrameProcessor.swift App/Render/NoiseReducer.swift App/Render/BackdropMaker.swift App/Render/PersonMask.swift App/Render/RawDeveloper.swift App/Render/ColorMath.swift App/Render/PhotoGrader.swift App/Render/LogPhoto.swift App/LUT/Thumbnails.swift App/LUT/Edits.swift App/Fix/*.swift"
+          SRC="App/AI/PhotoBrain.swift App/Render/FrameProcessor.swift App/Render/NoiseReducer.swift App/Render/BackdropMaker.swift App/Render/PersonMask.swift App/Render/RawDeveloper.swift App/Render/ColorMath.swift App/Render/PhotoGrader.swift App/Render/PortraitBlur.swift App/Render/LogPhoto.swift App/LUT/Thumbnails.swift App/LUT/Edits.swift App/Fix/*.swift"
           mkdir -p build/test; gunzip -c tools/tests/patches.dng.gz > build/test/patches.dng
           mkdir -p build/samples; i=1; for id in 1015 1027 292 164 1036; do curl -sfL "https://picsum.photos/id/$id/2000/1500.jpg" -o build/samples/$i.jpg || echo "no sample $id"; i=$((i+1)); done
           for t in photo person log load fix; do
@@ -34,7 +34,7 @@ jobs:
           echo 'final class Diagnostics { static let shared = Diagnostics(); func note(_ text: String) { print("NOTE", text) } }' > build/run_ai/note.swift
           for m in DetailSoft DetailClean ToneBrain; do xcrun coremlcompiler compile App/Models/$m.mlpackage build/run_ai > /dev/null || echo "error: $m does not compile"; done
           swiftc -O build/run_ai/main.swift $SRC App/AI/AIFinisher.swift build/run_ai/note.swift -o build/run_ai/run && ./build/run_ai/run || echo "error: test ai failed"
-          for n in blur vignette edits load fix_0 fix_1 fix_2 fix_3 fix_4 fix_5 video_0 video_1 video_2 video_3 video_4 video_5 crop_1 crop_2 crop_3 ai_1 ai_2 ai_3 ai_4 ai_5 ai_6 ai_7; do [ -f build/test/person_$n.jpg ] && { echo "SHOT p_$n BEGIN"; base64 -i build/test/person_$n.jpg | fold -w 200 | sed 's/^/IMG:/'; echo "SHOT p_$n END"; }; done; true
+          for n in blur vignette edits load fix_0 fix_1 fix_2 fix_3 fix_4 fix_5 video_0 video_1 video_2 video_3 video_4 video_5 crop_1 crop_2 crop_3 ai_1 ai_2 ai_3 ai_4 ai_5 ai_6 ai_7 ai_8 ai_9; do [ -f build/test/person_$n.jpg ] && { echo "SHOT p_$n BEGIN"; base64 -i build/test/person_$n.jpg | fold -w 200 | sed 's/^/IMG:/'; echo "SHOT p_$n END"; }; done; true
       - name: Build for the simulator
         run: |
           brew install xcodegen
@@ -52,7 +52,7 @@ jobs:
           xcrun simctl install "$ID" "$APP"
           for s in camera microphone photos-add; do xcrun simctl privacy "$ID" grant $s com.devansh.akaarcam || true; done
           shot() { xcrun simctl io "$ID" screenshot "$1.png" > /dev/null 2>&1; sips -Z 1000 -s format jpeg -s formatOptions 60 "$1.png" --out "$1.jpg" > /dev/null; echo "SHOT $1 BEGIN"; base64 -i "$1.jpg" | fold -w 200 | sed 's/^/IMG:/'; echo "SHOT $1 END"; }
-          for screen in none fix ai calibrate edit settings; do
+          for screen in none portrait ai photosettings; do
             SIMCTL_CHILD_AKAAR_SCREEN=$screen xcrun simctl launch --terminate-running-process "$ID" com.devansh.akaarcam
             sleep 7
             xcrun simctl spawn "$ID" launchctl list | grep akaarcam && echo "ALIVE $screen" || echo "CRASHED $screen"

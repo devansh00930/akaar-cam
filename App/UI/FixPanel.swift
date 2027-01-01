@@ -37,7 +37,7 @@ struct FixPanel: View {
             if hasAI { aiRow }
             if !engine.usesAI { enhanceRow }
 
-            if engine.mode != .photo, engine.stabilization, !engine.stabilizes {
+            if !engine.mode.isStill, engine.stabilization, !engine.stabilizes {
                 Text("Stabilization is off on this lens while Spot Fix is on.")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.7))
@@ -52,7 +52,7 @@ struct FixPanel: View {
     }
 
     /// The AI does not work on log photos and ProRAW.
-    private var hasAI: Bool { engine.mode == .photo && engine.ai != nil && !engine.usesPhotoRaw && !engine.usesPhotoLog }
+    private var hasAI: Bool { engine.mode.isStill && engine.ai != nil && !engine.usesPhotoRaw && !engine.usesPhotoLog }
 
     private var aiRow: some View {
         HStack(spacing: 10) {

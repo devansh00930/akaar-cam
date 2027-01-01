@@ -118,6 +118,12 @@ struct CameraScreen: View {
         case "ai":
             panel = .fix
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { engine.fakePhotoMode() }
+        case "portrait": DispatchQueue.main.asyncAfter(deadline: .now() + 3) { engine.fakePhotoMode(.portrait) }
+        case "photosettings":
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                engine.fakePhotoMode()
+                showSettings = true
+            }
         case "photo":
             engine.setMode(.photo)
             engine.fakeShot()
@@ -178,13 +184,15 @@ struct CameraScreen: View {
     }
 
     private var leftText: String {
-        if engine.mode == .photo { return "" }
+        if engine.mode.isStill { return "" }
         if engine.isCheckingRaw { return "Checking RAW" }
         return engine.usesRaw ? "RAW \(engine.rawRate) fps" : "\(engine.minutesLeft) min left"
     }
 
     private var modeText: String {
         switch engine.mode {
+        case .portrait:
+            return "Portrait  HEIC"
         case .photo:
             return (engine.photoSize == .full && engine.canShoot48 ? PhotoSize.full : .standard).rawValue
                 + (engine.usesPhotoRaw ? "  ProRAW" : "  HEIC")
@@ -200,7 +208,7 @@ struct CameraScreen: View {
     /// What ends up in the file.
     private var savedAs: String {
         if engine.simple { return "SIMPLE" }
-        if engine.mode == .photo {
+        if engine.mode.isStill {
             if engine.usesPhotoRaw { return "RAW" }
             if engine.usesPhotoLog { return "LOG" }
             if engine.usesAI, engine.isNaturalLook { return "AI" }
@@ -225,7 +233,7 @@ struct CameraScreen: View {
                     showFocus(at: location)
                 }
                 if engine.showGrid { GridLines().allowsHitTesting(false) }
-                if engine.showReelsGuide, engine.mode != .photo { ReelsGuide().allowsHitTesting(false) }
+                if engine.showReelsGuide, !engine.mode.isStill { ReelsGuide().allowsHitTesting(false) }
                 if !engine.isReady {
                     ProgressView()
                 }
@@ -240,6 +248,17 @@ struct CameraScreen: View {
                     AIPill(queue: ai)
                         .padding(.top, 52)
                         .frame(maxHeight: .infinity, alignment: .top)
+                        .allowsHitTesting(false)
+                }
+                if engine.isMacro {
+                    Label("Macro", systemImage: "camera.macro")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.yellow, in: Capsule())
+                        .padding(10)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                         .allowsHitTesting(false)
                 }
                 if engine.isLocked {
@@ -319,6 +338,8 @@ struct CameraScreen: View {
                 .frame(maxWidth: .infinity)
             }
 
+            if engine.mode == .portrait, panel == nil { PortraitSlider(engine: engine) }
+
             HStack(spacing: 6) {
                 lastShotButton
                 Spacer(minLength: 0)
@@ -346,7 +367,7 @@ struct CameraScreen: View {
                     if engine.canShootRaw, !engine.simple {
                         toggleChip("RAW", isOn: engine.photoRaw) { engine.setPhotoRaw(!engine.photoRaw) }
                     }
-                case .slowMotion, .timeLapse:
+                case .slowMotion, .timeLapse, .portrait:
                     EmptyView()
                 }
                 Spacer(minLength: 0)
@@ -364,7 +385,7 @@ struct CameraScreen: View {
             .disabled(engine.isRecording || engine.isSaving)
 
             if !engine.isRecording {
-                HStack(spacing: 20) {
+                HStack(spacing: 16) {
                     ForEach(CameraMode.allCases) { mode in
                         Button(mode.rawValue) { engine.setMode(mode) }
                             .font(.caption.weight(.semibold))
@@ -380,7 +401,7 @@ struct CameraScreen: View {
                 panelButton(.edit).disabled(engine.simple || engine.usesPhotoLog)
                     .opacity(engine.simple || engine.usesPhotoLog ? 0.3 : 1)
                 panelButton(.exposure)
-                RecordButton(isPhoto: engine.mode == .photo, isRecording: engine.isRecording, isSaving: engine.isSaving) {
+                RecordButton(isPhoto: engine.mode.isStill, isRecording: engine.isRecording, isSaving: engine.isSaving) {
                     engine.shutterPressed()
                 }
                 .disabled(!engine.isReady || engine.isSaving || engine.isCheckingRaw)
@@ -416,7 +437,7 @@ struct CameraScreen: View {
                 .clipShape(RoundedRectangle(cornerRadius: 9))
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.7), lineWidth: 1))
             }
-            .disabled(engine.mode == .photo && shot.id.isEmpty)      // the AI is still working on it
+            .disabled(engine.mode.isStill && shot.id.isEmpty)      // the AI is still working on it
             .accessibilityLabel("Last shot")
         } else {
             Color.clear.frame(width: 46, height: 46)
@@ -483,6 +504,33 @@ struct CameraScreen: View {
         }
         .padding()
     }
+}
+
+/// How strong the background blur is, as an f-number like on a big camera.
+struct PortraitSlider: View {
+    @ObservedObject var engine: CameraEngine
+
+    var body: some View {
+        VStack(spacing: 4) {
+            HStack {
+                Text("Blur").frame(width: 72, alignment: .leading)
+                Slider(value: step, in: 0...Float(PortraitBlur.stops.count - 1), step: 1).tint(.yellow)
+                Text(text).monospacedDigit().frame(width: 52, alignment: .trailing)
+            }
+            .font(.footnote)
+            Text("Tap what should stay sharp.").font(.caption).foregroundStyle(.white.opacity(0.7))
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 16)
+        .disabled(engine.isSaving)
+    }
+
+    private var step: Binding<Float> {
+        Binding(get: { Float(PortraitBlur.stops.firstIndex(of: engine.fStop) ?? 5) },
+                set: { engine.setStop(PortraitBlur.stops[min(max(Int($0.rounded()), 0), PortraitBlur.stops.count - 1)]) })
+    }
+
+    private var text: String { "f/" + (engine.fStop == engine.fStop.rounded() ? String(Int(engine.fStop)) : String(format: "%.1f", engine.fStop)) }
 }
 
 struct RecordButton: View {

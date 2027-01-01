@@ -158,6 +158,7 @@ final class AIFinisher {
             if isNoisy { words.append("noise cleaned") }
             let millions = Int((picture.extent.width * picture.extent.height / 1_000_000).rounded())
             words.append("\(millions) MP")
+            if effects.stop > 0 { words.append(PortraitBlur.foundNothing ? "no blur, nothing found to keep sharp" : "portrait") }
             return Result(data: data, summary: words.joined(separator: ", "), insight: insight, steps: timings.joined(separator: ", "))
         }
     }
@@ -763,7 +764,15 @@ final class AIFinisher {
                     let start = SIMD3<Float>(Float(r), Float(g), Float(b)) / Float(n - 1)
                     let input = AIFinisher.brighter(start, stops)
                     var c = toned(input)
+                    if sun > 0.02 {
+                        // Hard light: the light comes down a little and the colours stay strong. The local map does the rest.
+                        c = AIFinisher.brighter(c, -0.42 * sun)
+                        let level = max((c * AIFinisher.weights).sum(), 0.001)
+                        c = SIMD3(level + (c.x - level) * (1 + 0.28 * sun), level + (c.y - level) * (1 + 0.28 * sun),
+                                  level + (c.z - level) * (1 + 0.28 * sun))
+                    }
                     // Shadows may get deeper, but they stay open. In hard sun they may go deeper, like deep blacks in HDR+.
+                    // This runs after the sun darkening, so the shadows are not crushed by it.
                     let was = (input * AIFinisher.weights).sum(), now = max((c * AIFinisher.weights).sum(), 0.0001)
                     let open = min(max(1 - was / 0.45, 0), 1)
                     let least = was * (insight.faces.isEmpty ? 0.8 + 0.12 * sun : 0.92)
@@ -772,23 +781,47 @@ final class AIFinisher {
                         let part = open * min((least - now) / least * 3, 1)
                         c += (input * (least / max(was, 0.0001)) - c) * part
                     }
+                    // Last, so the colour model can not undo it: white stays white, dark places keep their own colour
+                    // (no purple shadows), the colour does not grow too much and skin stays warm.
+                    if !table.isEmpty {
+                        c = AIFinisher.natural(c, from: input, isPerson: insight.subject == .person, sun: sun)
+                    }
                     let level = max((c * AIFinisher.weights).sum(), 0.001)
                     if gamma < 1 { c *= pow(level, gamma - 1) }
                     // White stays white, the correction is for skin and everything of that brightness.
                     let part = 1 - level * level * level
                     c *= SIMD3<Float>.one + (tint - SIMD3<Float>.one) * part
-                    if sun > 0.02 {
-                        // Hard light: the light comes down a little and the colours stay strong. The local map does the rest.
-                        c = AIFinisher.brighter(c, -0.42 * sun)
-                        let level = max((c * AIFinisher.weights).sum(), 0.001)
-                        c = SIMD3(level + (c.x - level) * (1 + 0.28 * sun), level + (c.y - level) * (1 + 0.28 * sun),
-                                  level + (c.z - level) * (1 + 0.28 * sun))
-                    }
                     c = pointwiseMin(pointwiseMax(c, .zero), .one)
                     values += [c.x, c.y, c.z, 1]
                 }
             }
         }
         return values
+    }
+
+    /// Keeps the colour model from overdoing it. Measured next to the iPhone's own photos: it made white grey, the sky pale,
+    /// colours a third stronger and dark places purple.
+    static func natural(_ made: SIMD3<Float>, from input: SIMD3<Float>, isPerson: Bool = false, sun: Float = 0) -> SIMD3<Float> {
+        func smooth(_ a: Float, _ b: Float, _ x: Float) -> Float {
+            let t = min(max((x - a) / (b - a), 0), 1)
+            return t * t * (3 - 2 * t)
+        }
+        let was = (input * weights).sum(), now = (made * weights).sum()
+        var light = now + (min(now, was) - now) * smooth(0.28, 0.6, was) * 0.8       // bright places do not get brighter
+        // White stays white. In hard sun only the sun itself and the clipped white come back, so the sky can stay deeper.
+        let white = smooth(0.85, 0.98, was) * (1 - 0.65 * sun)
+        light += (max(was, light) - light) * white
+        let own = input - SIMD3(repeating: was)
+        var colour = made - SIMD3(repeating: now)
+        colour += (own - colour) * (1 - smooth(0.08, 0.32, was))                     // dark places keep their own colour
+        let before = (own * own).sum().squareRoot(), after = (colour * colour).sum().squareRoot()
+        let limit = before * 1.1 + 0.004
+        if after > limit { colour *= (limit + (after - limit) * 0.35) / after }
+        if isPerson, was > 0.02 {
+            // Skin that gets brighter keeps its warmth.
+            let warm = own * min(max(light / was, 1), 1.25)
+            if after < (warm * warm).sum().squareRoot() * 0.97 { colour += (warm - colour) * 0.75 }
+        }
+        return SIMD3(repeating: light) + colour
     }
 }

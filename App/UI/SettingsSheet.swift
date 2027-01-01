@@ -9,11 +9,12 @@ struct SettingsSheet: View {
             Form {
                 switch engine.mode {
                 case .photo: photoSettings
+                case .portrait: portraitSettings
                 case .video: videoSettings
                 case .slowMotion: slowMotionSettings
                 case .timeLapse: timeLapseSettings
                 }
-                if engine.mode != .photo {
+                if !engine.mode.isStill {
                     Section {
                         timerPicker
                         Toggle("Reels safe area", isOn: $engine.showReelsGuide)
@@ -63,10 +64,20 @@ extension SettingsSheet {
             if !engine.simple {
                 Toggle("Log photo", isOn: Binding(get: { engine.photoLog }, set: { engine.setPhotoLog($0) }))
             }
+            Toggle("Auto macro", isOn: Binding(get: { engine.autoMacro }, set: { engine.setAutoMacro($0) }))
             if engine.hasFlash { Toggle("Flash", isOn: $engine.flashOn) }
             timerPicker
         } footer: {
-            Text("48 MP works on the 1x camera. ProRAW is saved without a LUT. Log photo: flat 10-bit picture made from ProRAW, for grading.")
+            Text("Auto macro: the 1x camera takes sharp close-ups with the 0.5x lens. Not with 48 MP, ProRAW or Log. 48 MP works on the 1x camera. ProRAW is saved without a LUT. Log photo: flat 10-bit picture made from ProRAW, for grading.")
+        }
+    }
+
+    private var portraitSettings: some View {
+        Section {
+            if engine.hasFlash { Toggle("Flash", isOn: $engine.flashOn) }
+            timerPicker
+        } footer: {
+            Text("The live picture shows the blur around people. Things get their blur in the finished photo.")
         }
     }
 
