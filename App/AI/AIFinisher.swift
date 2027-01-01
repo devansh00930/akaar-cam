@@ -153,6 +153,10 @@ final class AIFinisher {
                                                         insight: insight, cube: cube, local: local, isPaused: isPaused, progress: progress)
             AIFinisher.step?("detail")
             lap("detail \(usedTiles) tiles")
+            // 5. The last touch, like an editor does it. A chosen LUT or edit is stronger.
+            let touch = table == nil && effects.isEmpty ? retouch(pixels, finished.width, finished.height, insight) : nil
+            touch?.apply(to: pixels, width: finished.width, height: finished.height)
+            lap("retouch")
             let picture = CIImage(cgImage: finished)
             if isPaused() { throw AIError.paused }
             guard let data = PhotoGrader.finish(picture, finished: finished, original: photo, properties: plain.properties, table: table, strength: 1,
@@ -165,11 +169,23 @@ final class AIFinisher {
             if fixer.lastHaze > 0.03 { words.append("haze removed") }
             if sun > 0.3 { words.append("sun light") }
             if isNoisy { words.append("noise cleaned") }
+            if let touch { words.append(touch.note) }
             let millions = Int((picture.extent.width * picture.extent.height / 1_000_000).rounded())
             words.append("\(millions) MP")
             if effects.stop > 0 { words.append(PortraitBlur.foundNothing ? "no blur, nothing found to keep sharp" : "portrait") }
             return Result(data: data, summary: words.joined(separator: ", "), insight: insight, steps: timings.joined(separator: ", ") + (free < Int.max ? ", \(free) MB free" : ""))
         }
+    }
+
+    private func retouch(_ pixels: UnsafeMutableRawPointer, _ width: Int, _ height: Int, _ insight: PhotoInsight) -> Retouch? {
+        guard insight.subject != .document, !insight.isInside else { return nil }
+        let copy = Retouch.small(pixels, width: width, height: height)
+        if let made = Retouch.sun(copy.values, width: copy.width, height: copy.height, amount: insight.faces.isEmpty ? 1 : 0.65) { return made }
+        guard insight.subject == .plant || insight.subject == .food else { return nil }
+        // Vision counts from the bottom.
+        let found = insight.salient.max { $0.width * $0.height < $1.width * $1.height } ?? CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
+        return Retouch.bloom(copy.values, width: copy.width, height: copy.height,
+                             box: CGRect(x: found.minX, y: 1 - found.maxY, width: found.width, height: found.height))
     }
 
     /// The picture in memory that the graphics chip can read directly. Otherwise it is copied again for each tile.

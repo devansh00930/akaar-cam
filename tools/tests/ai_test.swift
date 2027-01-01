@@ -148,6 +148,49 @@ if let (after, result) = try run("ai_6", jpeg(CIImage(cgImage: canvas.makeImage(
     if worst > 0.035 { fail("there are seams between the tiles") }
 }
 
+// The last touch against the sun: glare over a wall goes, the sky gets deeper, and no light line at the roof.
+do {
+    let w = 2016, h = 1512
+    var made = [SIMD4<UInt8>](repeating: .zero, count: w * h)
+    func wall(_ x: Int, _ y: Int) -> Bool { y > 810 || (x > 1680 && y > 660) }
+    for y in 0..<h {
+        for x in 0..<w {
+            let d = hypotf(Float(x) - 938, Float(y) - 592) / Float(w), glow = expf(-powf(d / 0.16, 2))
+            var c = SIMD3<Float>(0.56, 0.62, 0.68) + SIMD3(0.30, 0.24, 0.10) * glow + Float(y) / Float(h) * 0.12
+            if d < 0.036 { c = .one }
+            if wall(x, y) {
+                let isBrick = (y / 24) % 2 == 0 && (x / 60) % 3 != 0
+                c = (isBrick ? SIMD3(0.13, 0.07, 0.05) : SIMD3(0.16, 0.15, 0.14)) + SIMD3(0.38, 0.35, 0.28) * expf(-powf(d / 0.24, 2)) + 0.02
+            }
+            if x % 1700 > 1696, y > 400 { c = SIMD3(0.2, 0.2, 0.2) }        // a pole in the sky
+            made[y * w + x] = SIMD4(UInt8(min(c.x, 1) * 255), UInt8(min(c.y, 1) * 255), UInt8(min(c.z, 1) * 255), 255)
+        }
+    }
+    func picture() -> CIImage {
+        CIImage(bitmapData: made.withUnsafeBytes { Data($0) }, bytesPerRow: w * 4, size: CGSize(width: w, height: h), format: .RGBA8, colorSpace: p3)
+    }
+    let before = picture()
+    made.withUnsafeMutableBytes { bytes in
+        let copy = Retouch.small(bytes.baseAddress!, width: w, height: h)
+        guard let touch = Retouch.sun(copy.values, width: copy.width, height: copy.height) else { return fail("the sun was not found for the last touch") }
+        print("AI TEST touch:", touch.note)
+        let began = Date()
+        touch.apply(to: bytes.baseAddress!, width: w, height: h)
+        print("AI TEST touch took", Date().timeIntervalSince(began))
+    }
+    let after = picture()
+    sheet(before, after, "touch")
+    // Rows from the bottom
+    func at(_ image: CIImage, _ x: CGFloat, _ y: CGFloat, _ s: CGFloat = 60) -> SIMD3<Float> { average(image, CGRect(x: x, y: CGFloat(h) - y - s, width: s, height: s)) }
+    let glareBefore = at(before, 900, 880), glareAfter = at(after, 900, 880), cornerBefore = at(before, 1850, 1000), cornerAfter = at(after, 1850, 1000)
+    let skyBefore = at(before, 100, 60), skyAfter = at(after, 100, 60), roofAfter = at(after, 400, 790, 12), nearRoof = at(after, 400, 740, 12)
+    print("AI TEST touch: glare", glareBefore.y, glareAfter.y, "corner", cornerBefore.y, cornerAfter.y, "sky", skyBefore, skyAfter, "roof", roofAfter, nearRoof)
+    if glareAfter.y > glareBefore.y * 0.75 { fail("the glare stays") }
+    if cornerAfter.y < cornerBefore.y * 0.95 { fail("the dark wall got darker") }
+    if skyAfter.y > skyBefore.y * 0.9 || skyAfter.z - skyAfter.x < skyBefore.z - skyBefore.x { fail("the sky is not deeper") }
+    if abs(roofAfter.y - nearRoof.y) > 0.06 { fail("a line at the roof") }
+}
+
 // Light and colour stay near the photo from the camera: no black shadows, no too strong colours.
 func small(_ image: CIImage) -> [SIMD3<Float>] {
     let e = image.extent

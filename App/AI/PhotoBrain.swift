@@ -42,6 +42,8 @@ struct PhotoInsight {
     var text: [CGRect] = []
     var salient: [CGRect] = []      // the important part, for the fast AI detail
     var labels: [String] = []
+    /// A lamp in a room must not be taken for the sun.
+    var isInside = false
 }
 
 /// Looks at a photo with Apple's own on-device models. Nothing leaves the phone.
@@ -92,6 +94,9 @@ enum PhotoBrain {
         insight.text = words.isEmpty ? [] : words + (lines.results ?? []).map(\.boundingBox)
         let seen = (classify.results ?? []).filter { $0.confidence > 0.2 }.sorted { $0.confidence > $1.confidence }
         insight.labels = seen.prefix(8).map { "\($0.identifier) \(Int($0.confidence * 100))" }
+
+        func surest(_ words: [String]) -> Float { seen.filter { words.contains($0.identifier) }.map(\.confidence).max() ?? 0 }
+        insight.isInside = surest(["interior_room", "indoor", "ceiling", "lamp", "light_fixture"]) > max(surest(["outdoor", "sky", "sunset_sunrise", "land", "cloudy"]), 0.3)
 
         let textArea = insight.text.reduce(0) { $0 + $1.width * $1.height }
         if insight.faces.contains(where: { $0.width > 0.06 }) {
