@@ -296,6 +296,14 @@ enum NightStack {
         return out.map { max($0, 0.0015) }
     }
 
+    /// The part of all points that is not brighter than each of 256 values.
+    private static func steps(_ p: Plane) -> [Float] {
+        var count = [Float](repeating: 0, count: 256), all: Float = 0
+        for i in stride(from: 0, to: p.width * p.height, by: 37) { count[Int(min(max(p.values[i], 0), 1) * 255)] += 1; all += 1 }
+        var sum: Float = 0
+        return count.map { sum += $0; return sum / all }
+    }
+
     @inline(__always) private static func at(_ table: UnsafePointer<Float>, _ v: Float) -> Float {
         let x = min(max(v * 16 - 0.5, 0), 15), i = min(Int(x), 14)
         return table[i] + (table[i + 1] - table[i]) * (x - Float(i))
@@ -396,11 +404,18 @@ enum NightStack {
         var dark: (luma: Plane, blue: Plane, red: Plane)?, times: Float = 1
         if !short.isEmpty {
             let ratio = full / frames[short[0]].light
-            // Made as bright as the others, only to find out how it moved.
-            let same = (0..<256).map { shown(min(light(Float($0) / 255) * ratio, 1)) }
+            let baseSteps = steps(baseLuma)
             let l = Plane(w, h), b = Plane(hw, hh), r = Plane(hw, hh), n = Plane(w, h)
             for i in short.prefix(3) {
                 let own = frames[i].luma(), bright = Plane(w, h), from = own.values
+                // Made as bright as the others, only to find out how it moved. The camera has its own curve, so the same part
+                // of all points has to be darker than a value here and there.
+                let ownSteps = steps(own)
+                var same = [Float](repeating: 0, count: 256), j = 0
+                for k in 0..<256 {
+                    while j < 255, baseSteps[j] < ownSteps[k] { j += 1 }
+                    same[k] = Float(j) / 255
+                }
                 same.withUnsafeBufferPointer { same in
                     Plane.rows(h) { y in for x in y * w..<(y + 1) * w { bright.values[x] = same[Int(min(max(from[x], 0), 1) * 255)] } }
                 }
@@ -422,12 +437,21 @@ enum NightStack {
             }
             Plane.rows(h) { y in for x in y * w..<(y + 1) * w { l.values[x] = n.values[x] > 0 ? l.values[x] / n.values[x] : -9 } }
             dark = (l, b, r)
-            times = ratio
+            // How much brighter the long photos really are, from places that are bright but not burnt out.
+            var found: [Float] = []
+            for y in stride(from: 5, to: h, by: 11) {
+                for x in stride(from: 5, to: w, by: 11) {
+                    let a = baseSoft.values[min(y / 2, hh - 1) * hw + min(x / 2, hw - 1)], d = l.values[y * w + x]
+                    if a > 0.62, a < 0.85, d > 0.02 { found.append(light(a) / light(d)) }
+                }
+            }
+            found.sort()
+            times = found.count > 150 ? min(max(found[found.count / 2], ratio * 0.2), ratio * 1.6) : ratio
         }
 
         let gain = min(max(wanted / full, 1), 4)
         let pixels = developed(luma, blue, red, dark: dark, times: times, gain: gain, is709: base.is709)
-        let note = String(format: "%d + %d photos, %.1f used, moved up to %.0f px, grain %.3f, gain %.1f", long.count, short.count, used, farthest, fine![3], gain)
+        let note = String(format: "%d + %d photos, %.1f used, moved up to %.0f px, grain %.3f, gain %.1f, lamps %.1f", long.count, short.count, used, farthest, fine![3], gain, times)
         return Result(pixels: pixels, width: w, height: h, isP3: base.isP3, reference: chosen, note: note)
     }
 

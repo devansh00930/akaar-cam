@@ -65,7 +65,8 @@ func photo(_ n: Int, light: Float, shift: SIMD2<Float>, angle: Float, grain: Flo
                 let walker = Float(2000 + n * 90)
                 if !still, abs(Float(x) - walker) < 110, row > 1500, row < 2500 { l = SIMD3(0.10, 0.02, 0.02) }
                 l *= light
-                func noisy(_ v: Float) -> Float { NightStack.shown(min(max(v + bell(&random) * (v * 0.0016 + 0.000012).squareRoot() * grain, 0), 1)) }
+                // The iPhone makes dark parts brighter than the plain curve.
+                func noisy(_ v: Float) -> Float { powf(NightStack.shown(min(max(v + bell(&random) * (v * 0.0016 + 0.000012).squareRoot() * grain, 0), 1)), 0.8) }
                 let r = noisy(l.x), g = noisy(l.y), b = noisy(l.z), luma = 0.299 * r + 0.587 * g + 0.114 * b
                 y[row * rowY + x] = UInt8(min(max(luma * 255 + 0.5, 0), 255))
                 sum[x / 2] += SIMD2((b - luma) / 1.772, (r - luma) / 1.402) * 0.25
