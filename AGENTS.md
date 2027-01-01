@@ -10,10 +10,11 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 - Be honest about limits: no app creates real 16K detail or equals a newer iPhone.
 - Never ask for or type his passwords, Apple ID or 2FA codes. Never add his personal photos to this repo: it is or may become public.
 
-## State on 31 Dec 2026
+## State on 1 Jan 2027
 
 - Version 2.1 (AI Enhance) was installed on 31 Dec 2026.
 - Version 2.2 is release `v2.2-build27` (fast AI: detail on at most 12 important tiles, `AI steps:` timing line; HDR+ style sun processing: `backlight()` detects sun, tone cube lowers exposure/raises shadow floor, guided-filter `LocalTone` opens deep shadows, per-pixel highlight LUT darkens sky and keeps the sun white; summary tag `"sun light"`). He installs it himself. Do not use `v2.2-build19`, it crashes when a LUT is chosen. In 2.2 the AI goes on when the app is closed or the phone is locked. Tests passed. The part that only a real iPhone can show is open: whether iOS gives the long background time to a sideloaded app (`AKLongWork`) and whether the Neural Engine works in the background. Without it there are about 30 seconds after closing, then the photo waits for the next start. The problem report says what happened ("no long time", "closed with", "Neural Engine refused").
+- Version 2.3 is release `v2.3-build29` (portrait-mode merged): **Portrait** mode with blur slider f/16 to f/1.4, tap what stays sharp, uses iPhone depth picture when the photo has one (else person/object subject mask), portrait screen shows `PORTRAIT`, `Blur` slider, `Tap what should stay sharp`; photos saved as normal (AI + portrait blur in `App/AI/AIFinisher.swift` / `PhotoGrader`), `PortraitBlur.note` in problem report. **Auto Macro** (Settings, on by default): 1x photos take the 0.5x lens when something is too near. **No Spot Fix in Portrait** (button says "Not in Portrait"; close-up photos have moved pixels because depth, so Spot Fix is also skipped for macro). Natural AI colour guard runs after sun tone in the colour cube (`natural(..., sun:)`) so white stays white, sky not pale, shadows not purple and skin warm. Simulator tests passed (`ai_1` to `ai_9`, portrait screen alive).
 - Before each install run `tools/patch_ipa.py`, or the long background time is refused. Sideloadly changes the bundle ID.
 - The repo is public now, so builds are free. The Apple silicon Macs of GitHub can be busy for a long time ("job was not acquired by Runner"), so the IPA is built on `macos-15-intel`. The tests need Apple silicon: push to `simulator-check` uses `macos-15`, or start the workflow by hand with the runner `macos-26`.
 
@@ -21,12 +22,11 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 
 1. For a new version: download `AkaarCam.ipa` from the newest release and run `tools/patch_ipa.py` on it.
 2. Install with Sideloadly on his PC: iPhone on cable, choose the new IPA, he signs in, Start. Free Apple ID: the app runs 7 days, then install again.
-3. Ask him to test build 27: retake the terrace sun/backlit photo and compare with the normal camera; take 2 or 3 photos, lock the phone at once, look into Photos after 2 minutes. Then ask him to send Settings > Send problem report. Lines starting with `AI` show the time per photo and what was recognised; `AI steps:` shows look/fix/colour/detail/write time and how many tiles ran. Time and memory on the phone are not known yet. On the build Mac (CPU only) one 12 MP photo took about 63 s before fast mode; with 12 tiles it takes about a third. Fast mode still cannot finish 48 MP full detail in 1-2 s; help him see the real time from the report.
+3. Ask him to test build 29 (2.3): try Portrait (blur slider, tap what stays sharp, 1x/2x/3x), Auto Macro close-up, and retake the terrace sun/backlit photo and compare with the normal camera; take 2 or 3 photos, lock the phone at once, look into Photos after 2 minutes. Then ask him to send Settings > Send problem report. Lines starting with `AI` show the time per photo and what was recognised; `AI steps:` shows look/fix/colour/detail/write time and how many tiles ran. Time and memory on the phone are not known yet. On the build Mac (CPU only) one 12 MP photo took about 63 s before fast mode; with 12 tiles it takes about a third. Fast mode still cannot finish 48 MP full detail in 1-2 s; help him see the real time from the report.
 4. 2.0 was never confirmed by him either: colour of Simple video (was yellow in 1.9) and brightness of Log photos.
 
 ### Ideas he has not approved yet
 
-- PORTRAIT mode with depth, f/1.4 to f/16 slider, people and objects, 3x by default.
 - Questions still open: was the 1x lens glass changed before or after his hazy photos, is the crash with 0.5x in PHOTO gone, keep RAW in video or not.
 
 ## Build and test
@@ -43,7 +43,7 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 
 - `App/Camera/CameraEngine.swift`: session, modes, capture, saving. `photoTaken` decides between log, AI and normal finishing.
 - `App/Fix`: Spot Fix (gain map per lens), measured haze (`hazePart`), Enhance (`PhotoFixer`, works in strips).
-- `App/Render`: Metal frames, LUT, `PhotoGrader` (LUT, edits, HEIC with HDR layer), `LogPhoto`.
+- `App/Render`: Metal frames, LUT, `PhotoGrader` (LUT, edits, HEIC with HDR layer), `LogPhoto`, `PortraitBlur` (Portrait depth map, subject mask, f-stop blur).
 - `App/AI/PhotoBrain.swift`: Apple Vision, subject, faces, text.
 - `App/AI/AIFinisher.swift`: order is look, spots and haze, colour cube, then detail in tiles of 512 with margin 16 (step 480), blended and coloured per tile. Fast mode runs the detail model on at most 12 important tiles (`tileLimit`); the rest gets a fast upscale. Problem report has an `AI steps:` line with time per step.
 - `App/AI/AIQueue.swift`: photos are stored in Application Support first, one at a time, goes on in the background while iOS gives time, after three crashes the original is saved.
