@@ -70,13 +70,8 @@ func photo(_ n: Int, light: Float, shift: SIMD2<Float>, angle: Float, grain: Flo
     CVPixelBufferUnlockBaseAddress(buffer, [])
     return NightFrame(buffer, light: light * 100)!
 }
-func pixels(_ buffer: CVPixelBuffer) -> [SIMD3<Float>] {
-    CVPixelBufferLockBaseAddress(buffer, .readOnly)
-    defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-    let base = CVPixelBufferGetBaseAddress(buffer)!, row = CVPixelBufferGetBytesPerRow(buffer)
-    var out = [SIMD3<Float>](repeating: .zero, count: w * h)
-    for y in 0..<h { let p = (base + y * row).assumingMemoryBound(to: SIMD4<Float16>.self); for x in 0..<w { out[y * w + x] = SIMD3(Float(p[x].x), Float(p[x].y), Float(p[x].z)) } }
-    return out
+func pixels(_ r: NightStack.Result) -> [SIMD3<Float>] {
+    r.pixels.withUnsafeBytes { $0.bindMemory(to: SIMD4<UInt16>.self).map { SIMD3(Float($0.x), Float($0.y), Float($0.z)) / 65535 } }
 }
 func picture(_ v: [SIMD3<Float>]) -> CIImage {
     let bytes = v.map { c in SIMD4<UInt8>(UInt8(min(max(c.x, 0), 1) * 255), UInt8(min(max(c.y, 0), 1) * 255), UInt8(min(max(c.z, 0), 1) * 255), 255) }
@@ -100,13 +95,13 @@ print("NIGHT photos made")
 var began = Date()
 guard let result = NightStack.merge(long + short, wanted: 150) else { fail("nothing came back"); exit(1) }
 print("NIGHT merge took", String(format: "%.1f s,", Date().timeIntervalSince(began)), result.note, "reference", result.reference)
-let made = pixels(result.buffer)
+let made = pixels(result)
 
 // The same without grain and movement, and one single photo made as bright. The reference may be any of the first four.
 let (shift, angle) = moves[result.reference]
 let clean = pixels(NightStack.merge([photo(result.reference, light: 1, shift: shift, angle: angle, grain: 0), photo(result.reference, light: 1, shift: shift, angle: angle, grain: 0),
-                                     photo(result.reference, light: 0.1, shift: shift, angle: angle, grain: 0)], wanted: 150)!.buffer)
-let single = pixels(NightStack.merge([long[result.reference], long[result.reference]], wanted: 150)!.buffer)
+                                     photo(result.reference, light: 0.1, shift: shift, angle: angle, grain: 0)], wanted: 150)!)
+let single = pixels(NightStack.merge([long[result.reference], long[result.reference]], wanted: 150)!)
 func error(_ a: [SIMD3<Float>], _ r: CGRect) -> Float {
     var sum: Float = 0, n: Float = 0
     for y in Int(r.minY)..<Int(r.maxY) { for x in Int(r.minX)..<Int(r.maxX) { let d = a[y * w + x] - clean[y * w + x]; sum += (d * d).sum() / 3; n += 1 } }

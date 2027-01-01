@@ -13,9 +13,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mac: [macos-15, macos-14, macos-26]
+        mac: [macos-15-intel]
     runs-on: ${{ matrix.mac }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - run: |

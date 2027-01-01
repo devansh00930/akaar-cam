@@ -61,41 +61,45 @@ final class Plane {
 final class NightFrame {
     let width: Int, height: Int
     let light: Float                        // ISO times seconds
-    fileprivate let luma: Plane             // 0...1
-    fileprivate let blue: Plane, red: Plane // half size, around 0
     fileprivate let is709: Bool
+    private let bytes: UnsafeMutablePointer<UInt8>      // luma, then blue and red by turns in half the size
+    private let isFull: Bool
 
     init?(_ buffer: CVPixelBuffer, light: Float) {
-        let type = CVPixelBufferGetPixelFormatType(buffer)
-        let isFull = type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        let type = CVPixelBufferGetPixelFormatType(buffer), isFull = type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         guard isFull || type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, light > 0,
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let y = CVPixelBufferGetBaseAddressOfPlane(buffer, 0), let c = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) else { return nil }
         let w = CVPixelBufferGetWidth(buffer) / 2 * 2, h = CVPixelBufferGetHeight(buffer) / 2 * 2
+        guard w >= 256, h >= 256, let y = CVPixelBufferGetBaseAddressOfPlane(buffer, 0), let c = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) else { return nil }
         let rowY = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0), rowC = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
-        guard w >= 256, h >= 256 else { return nil }
         width = w
         height = h
         self.light = light
-        luma = Plane(w, h)
-        blue = Plane(w / 2, h / 2)
-        red = Plane(w / 2, h / 2)
+        self.isFull = isFull
+        bytes = .allocate(capacity: w * h * 3 / 2)
+        for j in 0..<h { memcpy(bytes + j * w, y + j * rowY, w) }
+        for j in 0..<(h / 2) { memcpy(bytes + (h + j) * w, c + j * rowC, w) }
         let matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
         is709 = matrix == (kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String)
-        let scaleY: Float = isFull ? 1 / 255 : 1 / 219, low: Float = isFull ? 0 : 16, scaleC: Float = isFull ? 1 / 255 : 1 / 224
-        let to = luma.values, b = blue.values, r = red.values
-        Plane.rows(h) { j in
-            let a = (y + j * rowY).assumingMemoryBound(to: UInt8.self), o = to + j * w
-            for x in 0..<w { o[x] = (Float(a[x]) - low) * scaleY }
-        }
-        Plane.rows(h / 2) { j in
-            let a = (c + j * rowC).assumingMemoryBound(to: UInt8.self), ob = b + j * (w / 2), or = r + j * (w / 2)
-            for x in 0..<(w / 2) {
-                ob[x] = (Float(a[2 * x]) - 128) * scaleC
-                or[x] = (Float(a[2 * x + 1]) - 128) * scaleC
-            }
-        }
+    }
+
+    deinit { bytes.deallocate() }
+
+    /// 0...1
+    fileprivate func luma() -> Plane {
+        let out = Plane(width, height), w = width, from = bytes, to = out.values
+        let scale: Float = isFull ? 1 / 255 : 1 / 219, low: Float = isFull ? 0 : 16
+        Plane.rows(height) { y in for x in y * w..<(y + 1) * w { to[x] = (Float(from[x]) - low) * scale } }
+        return out
+    }
+
+    /// Half the size, around 0. 0 is blue, 1 is red.
+    fileprivate func colour(_ n: Int) -> Plane {
+        let out = Plane(width / 2, height / 2), w = width / 2, from = bytes + width * height + n, to = out.values
+        let scale: Float = isFull ? 1 / 255 : 1 / 224
+        Plane.rows(height / 2) { y in for x in y * w..<(y + 1) * w { to[x] = (Float(from[2 * x]) - 128) * scale } }
+        return out
     }
 }
 
@@ -103,7 +107,8 @@ final class NightFrame {
 /// What moves is taken from one photo only, so it does not become a ghost. Plain arithmetic, so it can be tested anywhere.
 enum NightStack {
     struct Result {
-        let buffer: CVPixelBuffer       // RGBA, half floats, colours of the camera (Display P3)
+        let pixels: Data                // RGBA, 16 bits each, colours of the camera (Display P3)
+        let width: Int, height: Int
         let reference: Int              // the photo that the others were moved to
         let note: String
     }
@@ -120,9 +125,10 @@ enum NightStack {
 
     // MARK: Where did everything move to?
 
+    /// Half, quarter, eighth and sixteenth of the size.
     private static func pyramid(_ p: Plane) -> [Plane] {
-        var all = [p]
-        for _ in 0..<4 { all.append(all.last!.half()) }
+        var all = [p.half()]
+        for _ in 0..<3 { all.append(all.last!.half()) }
         return all
     }
 
@@ -143,17 +149,17 @@ enum NightStack {
     private static func moves(from a: [Plane], to b: [Plane], isRough: Bool) -> [SIMD2<Float>] {
         // The whole picture first, on the smallest copies.
         var best = (cost: Float.infinity, x: 0, y: 0)
-        let s = a[4], around = 20
+        let s = a[3], around = 20
         let edgeX = s.width / 10, edgeY = s.height / 10
         for dy in -around...around {
             for dx in -around...around {
-                let cost = difference(s, b[4], edgeX, edgeY, s.width - edgeX, s.height - edgeY, dx, dy, 2) * (1 + 0.002 * Float(abs(dx) + abs(dy)))
+                let cost = difference(s, b[3], edgeX, edgeY, s.width - edgeX, s.height - edgeY, dx, dy, 2) * (1 + 0.002 * Float(abs(dx) + abs(dy)))
                 if cost < best.cost { best = (cost, dx, dy) }
             }
         }
         var field = [SIMD2<Float>](repeating: SIMD2(Float(best.x), Float(best.y)) * 16, count: tilesX * tilesY)
         for level in isRough ? [3, 2] : [3, 2, 1] {
-            let p = a[level], q = b[level], size = Float(1 << level), reach = level == 3 ? 3 : 2, step = level == 1 ? 3 : level == 2 ? 2 : 1
+            let p = a[level - 1], q = b[level - 1], size = Float(1 << level), reach = level == 3 ? 3 : 2, step = level == 1 ? 3 : level == 2 ? 2 : 1
             let old = field
             var found = field
             found.withUnsafeMutableBufferPointer { out in
@@ -268,9 +274,9 @@ enum NightStack {
 
         // The sharpest of the first ones is the one that the others follow.
         var pyramids = [Int: [Plane]]()
-        for i in long { pyramids[i] = pyramid(frames[i].luma) }
+        for i in long { autoreleasepool { pyramids[i] = pyramid(frames[i].luma()) } }
         func sharpness(_ i: Int) -> Float {
-            let p = pyramids[i]![2]
+            let p = pyramids[i]![1]
             var sum: Float = 0
             for y in stride(from: 2, to: p.height - 2, by: 2) {
                 let a = p.values + y * p.width
@@ -279,12 +285,9 @@ enum NightStack {
             return sum
         }
         let chosen = long.prefix(4).max { sharpness($0) < sharpness($1) }!, base = frames[chosen], basePyramid = pyramids[chosen]!
-        let baseSoft = basePyramid[1].soft(1)
+        let baseSoft = basePyramid[0].soft(1), baseLuma = base.luma()
 
-        let luma = Plane(w, h), blue = Plane(hw, hh), red = Plane(hw, hh), count = Plane(hw, hh)
-        luma.values.update(from: base.luma.values, count: w * h)
-        blue.values.update(from: base.blue.values, count: hw * hh)
-        red.values.update(from: base.red.values, count: hw * hh)
+        let luma = base.luma(), blue = base.colour(0), red = base.colour(1), count = Plane(hw, hh)
         count.values.update(repeating: 1, count: hw * hh)
 
         var fine: [Float]?, coarse: [Float]?, farthest: Float = 0, used: Float = 0
@@ -292,11 +295,11 @@ enum NightStack {
             autoreleasepool {
                 let field = moves(from: basePyramid, to: pyramids[i]!, isRough: false)
                 farthest = max(farthest, field.map { ($0 * $0).sum().squareRoot() }.max() ?? 0)
-                let other = moved(frames[i].luma, field, size: 1)
-                let soft = moved(pyramids[i]![1].soft(1), field, size: 2)
-                let b = moved(frames[i].blue, field, size: 2), r = moved(frames[i].red, field, size: 2)
+                let other = moved(frames[i].luma(), field, size: 1)
+                let soft = moved(pyramids[i]![0].soft(1), field, size: 2)
+                let b = moved(frames[i].colour(0), field, size: 2), r = moved(frames[i].colour(1), field, size: 2)
                 let usual = grain(baseSoft, soft)
-                if coarse == nil { coarse = usual; fine = grain(base.luma, other) }
+                if coarse == nil { coarse = usual; fine = grain(baseLuma, other) }
 
                 // Much more difference than grain can make means that something moved.
                 let trust = Plane(hw, hh)
@@ -350,12 +353,12 @@ enum NightStack {
             let same = (0..<256).map { shown(min(light(Float($0) / 255) * ratio, 1)) }
             let l = Plane(w, h), b = Plane(hw, hh), r = Plane(hw, hh), n = Plane(w, h)
             for i in short.prefix(3) {
-                let bright = Plane(w, h), from = frames[i].luma.values
+                let own = frames[i].luma(), bright = Plane(w, h), from = own.values
                 same.withUnsafeBufferPointer { same in
                     Plane.rows(h) { y in for x in y * w..<(y + 1) * w { bright.values[x] = same[Int(min(max(from[x], 0), 1) * 255)] } }
                 }
                 let field = moves(from: basePyramid, to: pyramid(bright), isRough: true)
-                let a = moved(frames[i].luma, field, size: 1), mb = moved(frames[i].blue, field, size: 2), mr = moved(frames[i].red, field, size: 2)
+                let a = moved(own, field, size: 1), mb = moved(frames[i].colour(0), field, size: 2), mr = moved(frames[i].colour(1), field, size: 2)
                 Plane.rows(h) { y in
                     for x in y * w..<(y + 1) * w where a.values[x] > -1 { l.values[x] += a.values[x]; n.values[x] += 1 }
                 }
@@ -376,9 +379,9 @@ enum NightStack {
         }
 
         let gain = min(max(wanted / full, 1), 4)
-        guard let buffer = developed(luma, blue, red, dark: dark, times: times, gain: gain, is709: base.is709) else { return nil }
+        let pixels = developed(luma, blue, red, dark: dark, times: times, gain: gain, is709: base.is709)
         let note = String(format: "%d + %d photos, %.1f used, moved up to %.0f px, grain %.3f, gain %.1f", long.count, short.count, used, farthest, fine![3], gain)
-        return Result(buffer: buffer, reference: chosen, note: note)
+        return Result(pixels: pixels, width: w, height: h, reference: chosen, note: note)
     }
 
     /// Takes off the grain that is left. Where something moved fewer photos were used, so there it takes off more.
@@ -437,15 +440,10 @@ enum NightStack {
     // MARK: Light
 
     private static func developed(_ luma: Plane, _ blue: Plane, _ red: Plane, dark: (luma: Plane, blue: Plane, red: Plane)?, times: Float,
-                                  gain: Float, is709: Bool) -> CVPixelBuffer? {
+                                  gain: Float, is709: Bool) -> Data {
         let w = luma.width, h = luma.height, hw = blue.width, hh = blue.height
-        var made: CVPixelBuffer?
-        CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_64RGBAHalf,
-                            [kCVPixelBufferIOSurfacePropertiesKey: [String: Any](), kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &made)
-        guard let buffer = made, CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { return nil }
-        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-        guard let out = CVPixelBufferGetBaseAddress(buffer) else { return nil }
-        let row = CVPixelBufferGetBytesPerRow(buffer)
+        let row = w * 8
+        var pixels = Data(count: row * h)
 
         // Brightness tables, because powers are slow.
         let toLight = (0...1024).map { light(Float($0) / 1024) }, toShown = (0...2048).map { v in shown(Float(v) / 2048 * Float(v) / 2048) }
@@ -500,10 +498,12 @@ enum NightStack {
         }
         let most = bend > 0 ? (1 - knee) / logf(1 + bend * (white - knee)) : 1
 
+        pixels.withUnsafeMutableBytes { out in
+        let out = out.baseAddress!
         toLight.withUnsafeBufferPointer { t in
             toShown.withUnsafeBufferPointer { s in
                 Plane.rows(h) { y in
-                    let line = (out + y * row).assumingMemoryBound(to: SIMD4<Float16>.self)
+                    let line = (out + y * row).assumingMemoryBound(to: SIMD4<UInt16>.self)
                     for x in 0..<w {
                         var c = scene(x, y, t.baseAddress!) * gain
                         c = (c - SIMD3(repeating: black)) * (1 / (1 - black))
@@ -516,12 +516,13 @@ enum NightStack {
                         }
                         c.clamp(lowerBound: .zero, upperBound: .one)
                         let i = SIMD3(c.x.squareRoot(), c.y.squareRoot(), c.z.squareRoot()) * 2047.99
-                        func value(_ p: Float) -> Float16 { let n = Int(p), f = p - Float(n); return Float16(s[n] + (s[n + 1] - s[n]) * f) }
-                        line[x] = SIMD4(value(i.x), value(i.y), value(i.z), 1)
+                        func value(_ p: Float) -> UInt16 { let n = Int(p), f = p - Float(n); return UInt16(min(max(s[n] + (s[n + 1] - s[n]) * f, 0), 1) * 65535) }
+                        line[x] = SIMD4(value(i.x), value(i.y), value(i.z), .max)
                     }
                 }
             }
         }
-        return buffer
+        }
+        return pixels
     }
 }
