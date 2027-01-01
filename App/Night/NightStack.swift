@@ -1,5 +1,7 @@
+import CoreImage
 import CoreVideo
 import Foundation
+import ImageIO
 
 /// A picture with one value per point, in memory that several threads can use.
 final class Plane {
@@ -61,7 +63,7 @@ final class Plane {
 final class NightFrame {
     let width: Int, height: Int
     let light: Float                        // ISO times seconds
-    fileprivate let is709: Bool
+    fileprivate let is709: Bool, isP3: Bool
     private let bytes: UnsafeMutablePointer<UInt8>      // luma, then blue and red by turns in half the size
     private let isFull: Bool
 
@@ -82,6 +84,8 @@ final class NightFrame {
         for j in 0..<(h / 2) { memcpy(bytes + (h + j) * w, c + j * rowC, w) }
         let matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
         is709 = matrix == (kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String)
+        let colours = CVBufferCopyAttachment(buffer, kCVImageBufferColorPrimariesKey, nil) as? String
+        isP3 = colours == (kCVImageBufferColorPrimaries_P3_D65 as String)
     }
 
     deinit { bytes.deallocate() }
@@ -107,8 +111,9 @@ final class NightFrame {
 /// What moves is taken from one photo only, so it does not become a ghost. Plain arithmetic, so it can be tested anywhere.
 enum NightStack {
     struct Result {
-        let pixels: Data                // RGBA, 16 bits each, colours of the camera (Display P3)
+        let pixels: Data                // RGBA, 16 bits each
         let width: Int, height: Int
+        let isP3: Bool
         let reference: Int              // the photo that the others were moved to
         let note: String
     }
@@ -242,12 +247,12 @@ enum NightStack {
     }
 
     /// Usual difference at each brightness (16 steps), from points where most of the picture is the same.
-    private static func grain(_ a: Plane, _ b: Plane) -> [Float] {
+    private static func grain(_ a: Plane, _ b: Plane, by light: Plane? = nil) -> [Float] {
         var found = [[Float]](repeating: [], count: 16)
         for y in stride(from: 3, to: a.height, by: 7) {
             for x in stride(from: 3, to: a.width, by: 7) {
                 let p = a.values[y * a.width + x], q = b.values[y * a.width + x]
-                if q > -1 { found[min(max(Int((p + q) * 8), 0), 15)].append(abs(p - q)) }
+                if q > -1 { found[min(max(Int((light.map { $0.values[y * a.width + x] * 2 } ?? p + q) * 8), 0), 15)].append(abs(p - q)) }
             }
         }
         var out = [Float](repeating: -1, count: 16)
@@ -285,7 +290,7 @@ enum NightStack {
             return sum
         }
         let chosen = long.prefix(4).max { sharpness($0) < sharpness($1) }!, base = frames[chosen], basePyramid = pyramids[chosen]!
-        let baseSoft = basePyramid[0].soft(1), baseLuma = base.luma()
+        let baseSoft = basePyramid[0].soft(1), baseLuma = base.luma(), baseBlue = base.colour(0).soft(2), baseRed = base.colour(1).soft(2)
 
         let luma = base.luma(), blue = base.colour(0), red = base.colour(1), count = Plane(hw, hh)
         count.values.update(repeating: 1, count: hw * hh)
@@ -301,17 +306,25 @@ enum NightStack {
                 let usual = grain(baseSoft, soft)
                 if coarse == nil { coarse = usual; fine = grain(baseLuma, other) }
 
-                // Much more difference than grain can make means that something moved.
-                let trust = Plane(hw, hh)
+                // Much more difference than grain can make means that something moved. It may have the same light, so the colour counts too.
+                let trust = Plane(hw, hh), softBlue = b.soft(2), softRed = r.soft(2)
+                let usualBlue = grain(baseBlue, softBlue, by: baseSoft), usualRed = grain(baseRed, softRed, by: baseSoft)
+                let usualColour = zip(usualBlue, usualRed).map { max($0, $1) }
                 usual.withUnsafeBufferPointer { usual in
+                    usualColour.withUnsafeBufferPointer { usualColour in
                     Plane.rows(hh) { y in
                         for x in y * hw..<(y + 1) * hw {
                             let p = baseSoft.values[x], q = soft.values[x]
                             let sigma = at(usual.baseAddress!, p)
-                            trust.values[x] = q < -1 ? 0 : 1 - smooth(2.4 * sigma, 4.8 * sigma + 0.008, abs(p - q))
+                            let own = at(usualColour.baseAddress!, p), d = max(abs(baseBlue.values[x] - softBlue.values[x]), abs(baseRed.values[x] - softRed.values[x]))
+                            trust.values[x] = q < -1 ? 0 : (1 - smooth(2.4 * sigma, 4.8 * sigma + 0.008, abs(p - q))) * (1 - smooth(3 * own, 6 * own + 0.008, d))
                         }
                     }
+                    }
                 }
+                // A moving thing may look the same as the background in some places. The points around tell.
+                let around = trust.soft(9)
+                Plane.rows(hh) { y in for x in y * hw..<(y + 1) * hw { trust.values[x] *= smooth(0.45, 0.85, around.values[x]) } }
                 let weight = trust.soft(2)
                 Plane.rows(h) { y in
                     let o = luma.values + y * w, a = other.values + y * w, k = weight.values + (y / 2) * hw, t = trust.values + (y / 2) * hw
@@ -381,7 +394,7 @@ enum NightStack {
         let gain = min(max(wanted / full, 1), 4)
         let pixels = developed(luma, blue, red, dark: dark, times: times, gain: gain, is709: base.is709)
         let note = String(format: "%d + %d photos, %.1f used, moved up to %.0f px, grain %.3f, gain %.1f", long.count, short.count, used, farthest, fine![3], gain)
-        return Result(pixels: pixels, width: w, height: h, reference: chosen, note: note)
+        return Result(pixels: pixels, width: w, height: h, isP3: base.isP3, reference: chosen, note: note)
     }
 
     /// Takes off the grain that is left. Where something moved fewer photos were used, so there it takes off more.
@@ -524,5 +537,18 @@ enum NightStack {
         }
         }
         return pixels
+    }
+}
+
+extension NightStack.Result {
+    /// A photo file with 10 bits for each colour, so the dark parts have no steps. `properties` are those of a photo of the series.
+    func file(properties: [String: Any], context: CIContext) -> Data? {
+        let space = CGColorSpace(name: isP3 ? CGColorSpace.displayP3 : CGColorSpace.sRGB)!
+        let picture = CIImage(bitmapData: pixels, bytesPerRow: width * 8, size: CGSize(width: width, height: height), format: .RGBA16, colorSpace: space)
+            .settingProperties(properties)
+        let options = [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.95]
+        return (try? context.heif10Representation(of: picture, colorSpace: space, options: options))
+            ?? context.heifRepresentation(of: picture, format: .RGBA8, colorSpace: space, options: options)
+            ?? context.jpegRepresentation(of: picture, colorSpace: space, options: options)
     }
 }

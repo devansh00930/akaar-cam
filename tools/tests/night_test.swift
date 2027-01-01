@@ -110,7 +110,27 @@ func error(_ a: [SIMD3<Float>], _ r: CGRect) -> Float {
 let still = CGRect(x: 2600, y: 400, width: 900, height: 700), walked = CGRect(x: 1800, y: 1600, width: 900, height: 800), lamp = CGRect(x: 740, y: 640, width: 120, height: 120)
 print("NIGHT error still", error(made, still), "single", error(single, still), "| walker", error(made, walked), "single", error(single, walked))
 if error(made, still) > error(single, still) * 0.75 { fail("not cleaner than one photo") }
-if error(made, walked) > error(single, walked) * 1.25 + 0.004 { fail("a ghost where something moved") }
+// Average colour of small squares: grain does not change it, a ghost does.
+var ghosts = 0, squares = 0, worst: Float = 0
+for y in stride(from: Int(walked.minY), to: Int(walked.maxY), by: 20) {
+    for x in stride(from: Int(walked.minX), to: Int(walked.maxX), by: 20) {
+        var d = SIMD3<Float>.zero
+        for j in y..<y + 20 { for i in x..<x + 20 { d += made[j * w + i] - clean[j * w + i] } }
+        let most = max(abs(d.x), abs(d.y), abs(d.z)) / 400
+        worst = max(worst, most)
+        squares += 1
+        if most > 0.05 { ghosts += 1 }
+    }
+}
+print("NIGHT ghosts", ghosts, "of", squares, "worst", worst)
+if ghosts > squares / 200 { fail("a ghost where something moved") }
+began = Date()
+if let file = result.file(properties: [kCGImagePropertyOrientation as String: 6, kCGImagePropertyExifDictionary as String: [kCGImagePropertyExifISOSpeedRatings as String: [1600]]], context: context),
+   let source = CGImageSourceCreateWithData(file as CFData, nil), let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] {
+    print("NIGHT file", file.count / 1000, "kB", CGImageSourceGetType(source) ?? "?" as CFString, p[kCGImagePropertyDepth as String] ?? "?", p[kCGImagePropertyOrientation as String] ?? "?", p[kCGImagePropertyPixelWidth as String] ?? "?",
+          (p[kCGImagePropertyExifDictionary as String] as? [String: Any])?[kCGImagePropertyExifISOSpeedRatings as String] ?? "no ISO", String(format: "%.1f s", Date().timeIntervalSince(began)))
+    if p[kCGImagePropertyOrientation as String] as? Int != 6 { fail("the file has lost its direction") }
+} else { fail("no file") }
 // The stripes in the lamp must be visible.
 func spread(_ a: [SIMD3<Float>]) -> Float {
     var v: [Float] = []
