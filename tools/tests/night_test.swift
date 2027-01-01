@@ -150,6 +150,21 @@ func spread(_ a: [SIMD3<Float>]) -> Float {
 }
 print("NIGHT lamp stripes", spread(made), "without the dark photos", spread(single))
 if spread(made) < 0.02 { fail("the lamp is burnt out") }
+// Around it there must be no ring of grain.
+for (name, all) in [("made", made), ("single", single)] {
+    var grain: [Float] = []
+    for r in [105, 125, 150, 180, 220] {
+        var sum: Float = 0, n: Float = 0
+        for k in 0..<720 {
+            let t = Float(k) * .pi / 360, i = (700 + Int(Float(r) * sinf(t))) * w + 800 + Int(Float(r) * cosf(t))
+            let d = all[i] - (all[i - 2] + all[i + 2]) * 0.5
+            sum += (d * d).sum(); n += 1
+        }
+        grain.append((sum / n).squareRoot())
+    }
+    print("NIGHT grain around the lamp", name, grain)
+    if name == "made", grain.max()! > 0.03 { fail("a ring of grain around the lamp") }
+}
 func flipped(_ r: CGRect) -> CGRect { CGRect(x: r.minX, y: CGFloat(h) - r.maxY, width: r.width, height: r.height) }
 let a = picture(single), b = picture(made)
 save([(a, a.extent), (b, b.extent), (a, flipped(CGRect(x: 2700, y: 400, width: 600, height: 440))), (b, flipped(CGRect(x: 2700, y: 400, width: 600, height: 440)))], "night_1")

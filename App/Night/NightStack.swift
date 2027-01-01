@@ -436,7 +436,15 @@ enum NightStack {
                 }
             }
             Plane.rows(h) { y in for x in y * w..<(y + 1) * w { l.values[x] = n.values[x] > 0 ? l.values[x] / n.values[x] : -9 } }
-            dark = (l, b, r)
+            // The dark photos have much grain. Only real edges stay, like the wire of a lamp.
+            let calm = l.soft(2)
+            Plane.rows(h) { y in
+                for x in y * w..<(y + 1) * w where l.values[x] > -1 && calm.values[x] > -0.1 {
+                    let d = l.values[x] - calm.values[x], n: Float = 0.03
+                    l.values[x] = calm.values[x] + d * (d * d / (d * d + n * n))
+                }
+            }
+            dark = (l, b.soft(2), r.soft(2))
             // How much brighter the long photos really are, from places that are bright but not burnt out.
             var found: [Float] = []
             for y in stride(from: 5, to: h, by: 11) {
@@ -534,9 +542,9 @@ enum NightStack {
         /// Light of the scene, 1 is white in the long photos.
         func scene(_ x: Int, _ y: Int, _ table: UnsafePointer<Float>) -> SIMD3<Float> {
             let i = y * w + x, v = luma.values[i], c = colour(v, half(blue, x, y), half(red, x, y), table)
-            guard let dark, v > 0.7, dark.luma.values[i] > -1 else { return c }
+            guard let dark, v > 0.6, dark.luma.values[i] > -1 else { return c }
             let d = colour(dark.luma.values[i], half(dark.blue, x, y), half(dark.red, x, y), table) * times
-            let part = smooth(0.62, 0.92, shown(c.max()))
+            let part = smooth(0.84, 0.97, shown(c.max()))
             return c + (d - c) * part
         }
 
