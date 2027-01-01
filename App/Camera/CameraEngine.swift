@@ -2253,19 +2253,37 @@ final class CameraEngine: NSObject, ObservableObject {
         guard !isSaving, countdown == 0, exposureMode == .auto else { return }
         let seconds = Float(device.exposureDuration.seconds), offset = device.exposureTargetOffset
         guard seconds.isFinite, seconds > 0, offset.isFinite else { return }
-        let light = device.iso * seconds * pow(2, min(max(-offset, -1), 4))
+        // A locked exposure stays what it is.
+        let light = device.iso * seconds * (isLocked ? 1 : pow(2, min(max(-offset, -1), 4)))
         nightLight = isDark ? nightLight * 0.4 + light * 0.6 : light
         // The other cameras have smaller sensors or darker lenses.
         let limit: Float = lens == .wide || lens == .wide2x ? 28 : 18
         if light > limit { darkTicks = min(darkTicks + 1, 4) } else if light < limit * 0.65 { darkTicks = max(darkTicks - 1, 0) }
         if darkTicks == 4, !isDark, !isMacro {
             Diagnostics.shared.note(String(format: "dark, light %.0f", light))
-            changeCamera { isDark = true }
+            changeForLight { isDark = true }
             restMeter.start()
-        } else if darkTicks == 0, isDark {
+        } else if darkTicks == 0, isDark, autoFocus, autoWhiteBalance, !isLocked {
             Diagnostics.shared.note(String(format: "no longer dark, light %.0f", light))
-            changeCamera { leaveDark() }
+            changeForLight { leaveDark() }
+        } else if usesNight, device.isVirtualDevice, !isMacro, !isLocked, afterSetup == nil {
+            applyFormat()       // the flash was switched off again
         }
+    }
+
+    /// The other camera starts with everything automatic. Nobody asked for the change, so focus and brightness come back.
+    private func changeForLight(_ change: () -> Void) {
+        let before = usesMacroCamera, point = tapPoint, wasLocked = isLocked, stops = brightness
+        change()
+        guard usesMacroCamera != before else { return }
+        afterSetup = { [weak self] in
+            guard let self else { return }
+            if stops != 0 { setBrightness(stops) }
+            guard let point else { return }
+            let place = CGPoint(x: 1 - CGFloat(point.y), y: CGFloat(point.x))
+            if wasLocked { lockFocus(at: place) } else { focus(at: place) }
+        }
+        applyFormat()
     }
 
     private func leaveDark() {

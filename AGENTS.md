@@ -75,3 +75,12 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 - Live picture: photo modes drop late frames and use screen-size frames, the preview draws each new frame once at up to 60 checks a second, status values publish only real changes.
 - Background: AIQueue reports progress every second (`startPulse`), waits for the open app when under 500 MB are free, and Portrait blurs in place. The problem report shows MB free, live fps and how the long time ended.
 - Not proven on the iPhone yet: focus lock, live picture speed, the long background task.
+
+## Version 2.5 (1 January 2027): Night mode
+
+- iOS gives its own Night mode to no other app, so the app makes one. `App/Night/NightStack.swift` (plain Swift): `NightPlan` picks times and ISO, `NightStack.merge` puts 6 to 9 long photos and 2 or 3 dark ones together. It lines up small tiles, leaves out what moved (by light and by colour), and takes lamps from the dark photos.
+- `App/Night/NightCamera.swift`: takes the series with bracketed captures. Any problem ends in a normal single photo.
+- `CameraEngine.updateNight`: dark means ISO times seconds above 28 (18 on 0.5x, 3x and front) for about a second. Then 1x leaves the double camera, because that one has no manual exposure. Only PHOTO, not with flash, RAW, log or manual exposure.
+- `AIFinisher`: `isNight` (ISO times seconds of the file at least 25) switches off the sun steps, which took lamps for a sun and opened the dark, and lowers AI detail to 0.3 at most. Do not add AI detail because of grain: it paints things that are not there.
+- Test: `tools/tests/night_test.swift`, quick run by a push to the branch `night-check`.
+- Not proven on the iPhone yet: the whole series (times, alignment, how long it takes) and the change of camera in the dark.
