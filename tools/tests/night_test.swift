@@ -60,7 +60,10 @@ func photo(_ n: Int, light: Float, shift: SIMD2<Float>, angle: Float, grain: Flo
                 let px = Float(x) - Float(w) / 2, py = Float(row) - Float(h) / 2
                 let u = px * cosine - py * sine + Float(sw) / 2 + shift.x, v = px * sine + py * cosine + Float(sh) / 2 + shift.y
                 let i = min(max(Int(u), 0), sw - 2), j = min(max(Int(v), 0), sh - 2), fx = u - Float(i), fy = v - Float(j)
-                var l = (scene[j * sw + i] * (1 - fx) + scene[j * sw + i + 1] * fx) * (1 - fy) + (scene[(j + 1) * sw + i] * (1 - fx) + scene[(j + 1) * sw + i + 1] * fx) * fy
+                let at = j * sw + i, below = at + sw
+                let high: SIMD3<Float> = scene[at] + (scene[at + 1] - scene[at]) * fx
+                let low: SIMD3<Float> = scene[below] + (scene[below + 1] - scene[below]) * fx
+                var l: SIMD3<Float> = high + (low - high) * fy
                 // Somebody walks through the picture.
                 let walker = Float(2000 + n * 90)
                 if !still, abs(Float(x) - walker) < 110, row > 1500, row < 2500 { l = SIMD3(0.10, 0.02, 0.02) }
