@@ -59,6 +59,40 @@ final class Plane {
     }
 }
 
+/// How long and how sensitive the photos of a series are.
+struct NightPlan {
+    private(set) var seconds: Double, iso: Float                // long photos
+    private(set) var shortSeconds: Double, shortISO: Float      // one darker photo in each group, for lamps
+    let count: Int, groups: Int                                 // long photos in a group
+    let wanted: Float
+
+    var light: Float { Float(seconds) * iso }
+    var note: String {
+        String(format: "light %.0f, %d x (%d at %.3f s ISO %.0f + %.3f s ISO %.0f)", wanted, groups, count, seconds, iso, shortSeconds, shortISO)
+    }
+
+    /// `wanted` is ISO times seconds for the right light, `hand` the longest time that stays sharp in a hand. `most` photos fit into one group.
+    init?(wanted: Float, hand: Double, isResting: Bool, iso range: ClosedRange<Float>, seconds times: ClosedRange<Double>, most: Int) {
+        guard most >= 3, wanted.isFinite, wanted > 0, range.lowerBound > 0 else { return nil }
+        self.wanted = wanted
+        count = min(most, 4) - 1
+        groups = most >= 4 && wanted < 120 ? 2 : 3
+        // Steps of 1/100 s: lamps on 50 Hz mains flicker in that time, and other times give stripes.
+        func even(_ t: Double) -> Double { max((t * 100).rounded(.down) / 100, 0.01) }
+        let longest = min(isResting ? min(hand * 4, 0.5) : hand, times.upperBound)
+        seconds = max(even(min(longest, Double(wanted / range.lowerBound))), times.lowerBound)
+        // More than this is only the same picture made brighter, that is better done after putting them together.
+        iso = min(max(wanted / Float(seconds), range.lowerBound), min(range.upperBound, 5000))
+        let less = Float(seconds) * iso / 8
+        shortSeconds = max(even(min(Double(less / max(iso / 2, range.lowerBound)), seconds)), times.lowerBound)
+        shortISO = min(max(less / Float(shortSeconds), range.lowerBound), range.upperBound)
+        if Float(shortSeconds) * shortISO > less * 1.5 {
+            shortISO = range.lowerBound
+            shortSeconds = max(Double(less / shortISO), times.lowerBound)
+        }
+    }
+}
+
 /// One photo of a night series, copied out of the camera's memory.
 final class NightFrame {
     let width: Int, height: Int

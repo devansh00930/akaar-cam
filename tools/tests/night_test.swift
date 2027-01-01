@@ -11,6 +11,15 @@ func fail(_ text: String) { print("error: NIGHT", text); failed = true }
 struct Random { var s: UInt64; mutating func next() -> Float { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return Float(s >> 40) / Float(1 << 24) } }
 func bell(_ r: inout Random) -> Float { (-2 * logf(max(r.next(), 1e-7))).squareRoot() * cosf(2 * .pi * r.next()) }
 
+for (wanted, rest) in [(Float(20), false), (30, false), (80, false), (400, false), (3000, false), (80, true), (400, true)] {
+    for hand in [0.12, 0.06] {
+        guard let p = NightPlan(wanted: wanted, hand: hand, isResting: rest, iso: 55...12768, seconds: 0.00002...1, most: 4) else { fail("no plan"); continue }
+        print("NIGHT plan", p.note)
+        let short = Float(p.shortSeconds) * p.shortISO
+        if p.light > wanted * 1.01 || p.seconds > hand * (rest ? 4 : 1) + 0.001 || short > p.light * 0.4 || short < p.light * 0.04 { fail("plan") }
+    }
+}
+
 let w = 4032, h = 3024
 let space = CGColorSpace(name: CGColorSpace.displayP3)!, context = CIContext()
 // The scene in light, somewhat larger than the photos.

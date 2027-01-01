@@ -30,11 +30,13 @@ jobs:
             mkdir -p build/run_$t; cp tools/tests/${t}_test.swift build/run_$t/main.swift; cp App/Resources/Shaders.txt build/run_$t/
             swiftc -O build/run_$t/main.swift $SRC -o build/run_$t/run && ./build/run_$t/run || echo "error: test $t failed"
           done
+          mkdir -p build/run_night; cp tools/tests/night_test.swift build/run_night/main.swift
+          swiftc -O build/run_night/main.swift App/Night/NightStack.swift -o build/run_night/run && ./build/run_night/run build/samples/4.jpg || echo "error: test night failed"
           mkdir -p build/run_ai; cp tools/tests/ai_test.swift build/run_ai/main.swift; cp App/Resources/Shaders.txt App/Resources/tone.bin build/run_ai/
           echo 'final class Diagnostics { static let shared = Diagnostics(); func note(_ text: String) { print("NOTE", text) } }' > build/run_ai/note.swift
           for m in DetailSoft DetailClean ToneBrain; do xcrun coremlcompiler compile App/Models/$m.mlpackage build/run_ai > /dev/null || echo "error: $m does not compile"; done
           swiftc -O build/run_ai/main.swift $SRC App/AI/AIFinisher.swift App/AI/Retouch.swift build/run_ai/note.swift -o build/run_ai/run && ./build/run_ai/run || echo "error: test ai failed"
-          for n in blur vignette edits load fix_0 fix_1 fix_2 fix_3 fix_4 fix_5 video_0 video_1 video_2 video_3 video_4 video_5 crop_1 crop_2 crop_3 ai_1 ai_2 ai_3 ai_4 ai_5 ai_6 ai_7 ai_8 ai_9 ai_sun touch; do [ -f build/test/person_$n.jpg ] && { echo "SHOT p_$n BEGIN"; base64 -i build/test/person_$n.jpg | fold -w 200 | sed 's/^/IMG:/'; echo "SHOT p_$n END"; }; done; true
+          for n in blur vignette edits load fix_0 fix_1 fix_2 fix_3 fix_4 fix_5 video_0 video_1 video_2 video_3 video_4 video_5 crop_1 crop_2 crop_3 ai_1 ai_2 ai_3 ai_4 ai_5 ai_6 ai_7 ai_8 ai_9 ai_sun ai_night ai_day night_1 night_2 touch; do [ -f build/test/person_$n.jpg ] && { echo "SHOT p_$n BEGIN"; base64 -i build/test/person_$n.jpg | fold -w 200 | sed 's/^/IMG:/'; echo "SHOT p_$n END"; }; done; true
       - name: Build for the simulator
         run: |
           brew install xcodegen
@@ -52,7 +54,7 @@ jobs:
           xcrun simctl install "$ID" "$APP"
           for s in camera microphone photos-add; do xcrun simctl privacy "$ID" grant $s com.devansh.akaarcam || true; done
           shot() { xcrun simctl io "$ID" screenshot "$1.png" > /dev/null 2>&1; sips -Z 1000 -s format jpeg -s formatOptions 60 "$1.png" --out "$1.jpg" > /dev/null; echo "SHOT $1 BEGIN"; base64 -i "$1.jpg" | fold -w 200 | sed 's/^/IMG:/'; echo "SHOT $1 END"; }
-          for screen in none portrait ai photosettings; do
+          for screen in none night portrait ai photosettings; do
             SIMCTL_CHILD_AKAAR_SCREEN=$screen xcrun simctl launch --terminate-running-process "$ID" com.devansh.akaarcam
             sleep 7
             xcrun simctl spawn "$ID" launchctl list | grep akaarcam && echo "ALIVE $screen" || echo "CRASHED $screen"

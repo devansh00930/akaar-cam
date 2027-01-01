@@ -23,3 +23,14 @@ jobs:
           curl -sfL "https://picsum.photos/id/164/2000/1500.jpg" -o build/a.jpg
           swiftc -O build/run/main.swift App/Night/NightStack.swift -o build/run/run && ./build/run/run build/a.jpg || echo "error: night failed"
           for n in night_1 night_2; do [ -f build/test/person_$n.jpg ] && { echo "SHOT p_$n BEGIN"; base64 -i build/test/person_$n.jpg | fold -w 200 | sed 's/^/IMG:/'; echo "SHOT p_$n END"; }; done; true
+  compile:
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          brew install xcodegen > /dev/null 2>&1; xcodegen generate > /dev/null
+          xcodebuild build -project AkaarCam.xcodeproj -scheme AkaarCam -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" > build.log 2>&1
+          grep -E "error:|warning: |BUILD" build.log | grep -vi "metadata\|appintents" | sort -u | head -60
+          grep -q "BUILD SUCCEEDED" build.log

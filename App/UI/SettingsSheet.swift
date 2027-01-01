@@ -64,11 +64,12 @@ extension SettingsSheet {
             if !engine.simple {
                 Toggle("Log photo", isOn: Binding(get: { engine.photoLog }, set: { engine.setPhotoLog($0) }))
             }
+            Toggle("Night mode", isOn: Binding(get: { engine.nightMode }, set: { engine.setNightMode($0) }))
             Toggle("Auto macro", isOn: Binding(get: { engine.autoMacro }, set: { engine.setAutoMacro($0) }))
             if engine.hasFlash { Toggle("Flash", isOn: $engine.flashOn) }
             timerPicker
         } footer: {
-            Text("Auto macro: the 1x camera takes sharp close-ups with the 0.5x lens. Not with 48 MP, ProRAW or Log. 48 MP works on the 1x camera. ProRAW is saved without a LUT. Log photo: flat 10-bit picture made from ProRAW, for grading.")
+            Text("Night mode: in the dark the app takes several photos and puts them together into one clean 12 MP photo. Hold still for about a second. Auto macro: the 1x camera takes sharp close-ups with the 0.5x lens. Not with 48 MP, ProRAW or Log. 48 MP works on the 1x camera. ProRAW is saved without a LUT. Log photo: flat 10-bit picture made from ProRAW, for grading.")
         }
     }
 

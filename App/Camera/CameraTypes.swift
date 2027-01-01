@@ -134,3 +134,10 @@ let whiteBalancePresets = [
     WhiteBalancePreset(name: "Cloud", kelvin: 6500),
     WhiteBalancePreset(name: "Shade", kelvin: 7500)
 ]
+
+/// What a night photo is doing.
+enum NightStep {
+    case none
+    case hold       // the series is taken, the phone must not move
+    case merge      // the photos are put together
+}

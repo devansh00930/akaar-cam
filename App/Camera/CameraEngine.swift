@@ -40,6 +40,9 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published private(set) var fStop: Float              // f-number of Portrait
     @Published private(set) var autoMacro: Bool          // 1x photos take the 0.5x lens when something is too near
     @Published private(set) var isMacro = false          // it does so right now
+    @Published private(set) var nightMode: Bool          // in the dark, photos are made from a series
+    @Published private(set) var isDark = false
+    @Published private(set) var nightStep = NightStep.none
     @Published private(set) var isCheckingRaw = false
     @Published private(set) var canShoot48 = false
     @Published private(set) var canShootRaw = false
@@ -123,6 +126,10 @@ final class CameraEngine: NSObject, ObservableObject {
     private var reduceNoise = true                         // dataQueue
     private var backLens = Lens.wide                       // main
     private var portraitLens = Lens.wide2x                 // main
+    private var darkTicks = 0                              // main, see updateNight
+    private var nightLight: Float = 0                      // main, ISO times seconds that the scene needs
+    private var nightCamera: NightCamera?                  // main
+    private let restMeter = RestMeter()                    // main
     private var tapPoint: SIMD2<Float>?                    // main, on the picture as the sensor sees it
     private var manualHold = false                         // main, see takesOwnCamera
     private var afterSetup: (() -> Void)?                  // main
@@ -207,6 +214,7 @@ final class CameraEngine: NSObject, ObservableObject {
         let savedStop = defaults.float(forKey: "stop")
         fStop = PortraitBlur.stops.contains(savedStop) ? savedStop : 2.8
         autoMacro = defaults.object(forKey: "autoMacro") as? Bool ?? true
+        nightMode = defaults.object(forKey: "nightMode") as? Bool ?? true
         let savedSlow = defaults.integer(forKey: "slowRate")
         slowRate = slowMotionRates.contains(savedSlow) ? savedSlow : 120
         let savedInterval = defaults.double(forKey: "lapseInterval")
@@ -247,7 +255,7 @@ final class CameraEngine: NSObject, ObservableObject {
         for lens in Lens.calibrated {
             if let map = SpotStore.load(lens.rawValue) { spotMaps[lens] = map }
         }
-        ai?.isHeld = { [weak self] in self?.isRecording == true }
+        ai?.isHeld = { [weak self] in self?.isRecording == true || (self?.nightStep ?? .none) != .none }
         ai?.spotGain = { [weak self] name in
             guard let self, let lens = Lens(rawValue: name), let map = spotMaps[lens] else { return nil }
             return gainTexture(for: lens, map: map)
@@ -410,7 +418,22 @@ final class CameraEngine: NSObject, ObservableObject {
     /// 48 MP, ProRAW, log and manual controls need the 1x camera alone.
     private var usesMacroCamera: Bool {
         autoMacro && mode == .photo && lens == .wide && !manualHold && calibration == .off
-            && photoSize == .standard && !(photoRaw && !simple) && !usesPhotoLog
+            && photoSize == .standard && !(photoRaw && !simple) && !usesPhotoLog && !usesNight
+    }
+
+    /// The dark is no problem for flash, RAW and log photos and own exposure: they stay as they are.
+    var canNight: Bool {
+        isDark && mode == .photo && calibration == .off && exposureMode == .auto && !usesPhotoRaw && !usesPhotoLog && !(flashOn && hasFlash)
+    }
+
+    var usesNight: Bool { nightMode && canNight }
+
+    func setNightMode(_ value: Bool) {
+        guard !isSaving else { return }
+        changeCamera {
+            nightMode = value
+            UserDefaults.standard.set(value, forKey: "nightMode")
+        }
     }
 
     /// For changes that may need the other camera.
@@ -1890,6 +1913,81 @@ final class CameraEngine: NSObject, ObservableObject {
         guard mode.isStill, isReady, !isSaving else { return }
         keepShotImage()
         isSaving = true
+        if usesNight, takeNightPhoto() { return }
+        takeSinglePhoto()
+    }
+
+    /// Several photos in the dark, put together into one. Returns false when this camera cannot do it.
+    private func takeNightPhoto() -> Bool {
+        guard let device, !device.isVirtualDevice, nightCamera == nil else { return false }
+        let times: [Lens: Double] = [.ultraWide: 0.16, .wide: 0.12, .wide2x: 0.08, .front: 0.10]     // what stays sharp in a hand
+        let format = device.activeFormat
+        guard let plan = NightPlan(wanted: nightLight, hand: times[lens] ?? 0.06, isResting: restMeter.isResting, iso: format.minISO...format.maxISO,
+                                   seconds: format.minExposureDuration.seconds...format.maxExposureDuration.seconds,
+                                   most: photoOutput.maxBracketedCapturePhotoCount) else { return false }
+        nightStep = .hold
+        // Focus and colour must not change in the middle of the series.
+        let focusBefore = device.focusMode, colourBefore = device.whiteBalanceMode
+        withDevice { device in
+            if focusBefore == .continuousAutoFocus, device.isFocusModeSupported(.locked) { device.focusMode = .locked }
+            if colourBefore == .continuousAutoWhiteBalance, device.isWhiteBalanceModeSupported(.locked) { device.whiteBalanceMode = .locked }
+        }
+        let angle = rotation?.videoRotationAngleForHorizonLevelCapture ?? 90
+        let camera = NightCamera(output: photoOutput, queue: sessionQueue, plan: plan, size: normalPhotoSize) { [weak self] series in
+            guard let self else { return }
+            nightCamera = nil
+            if device == self.device {
+                withDevice { device in
+                    if focusBefore == .continuousAutoFocus, self.autoFocus, !self.isLocked { device.focusMode = focusBefore }
+                    if colourBefore == .continuousAutoWhiteBalance, self.autoWhiteBalance { device.whiteBalanceMode = colourBefore }
+                }
+            }
+            guard let series else {
+                // Better a normal photo than none.
+                nightStep = .none
+                return takeSinglePhoto()
+            }
+            nightStep = .merge
+            beginBackgroundTask()
+            let isOpen = UIApplication.shared.applicationState == .active
+            DispatchQueue.global(qos: .userInitiated).async {
+                let began = Date()
+                let data: Data? = autoreleasepool {
+                    guard let result = NightStack.merge(series.frames, wanted: plan.wanted) else { return nil }
+                    Diagnostics.shared.note("night: \(result.note)")
+                    let properties = CameraEngine.nightProperties(series.properties, plan: plan, photos: series.frames.count, angle: Int(angle.rounded()))
+                    return (isOpen ? result.file(properties: properties, context: CIContext(options: [.cacheIntermediates: false])) : nil)
+                        ?? result.file(properties: properties, context: CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false]))
+                }
+                Diagnostics.shared.note(String(format: "night photo made in %.1f s, %d kB", Date().timeIntervalSince(began), (data?.count ?? 0) / 1000))
+                DispatchQueue.main.async {
+                    self.nightStep = .none
+                    if let data { self.photoReady(data, isRaw: false) } else { self.takeSinglePhoto() }
+                }
+            }
+        }
+        nightCamera = camera
+        sessionQueue.async { [self] in
+            if let connection = photoOutput.connection(with: .video), connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
+            camera.start()
+        }
+        return true
+    }
+
+    /// The data of one photo, with the time of all of them.
+    private static func nightProperties(_ one: [String: Any], plan: NightPlan, photos: Int, angle: Int) -> [String: Any] {
+        var all = one
+        var exif = all[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
+        exif[kCGImagePropertyExifExposureTime as String] = plan.seconds * Double(plan.count * plan.groups)
+        exif[kCGImagePropertyExifISOSpeedRatings as String] = [Int(plan.iso.rounded())]
+        exif[kCGImagePropertyExifShutterSpeedValue as String] = nil
+        all[kCGImagePropertyExifDictionary as String] = exif
+        all[kCGImagePropertyMakerAppleDictionary as String] = nil       // belongs to the single photo
+        if all[kCGImagePropertyOrientation as String] == nil { all[kCGImagePropertyOrientation as String] = [0: 1, 90: 6, 180: 3, 270: 8][angle] ?? 6 }
+        return all
+    }
+
+    private func takeSinglePhoto() {
         let raw = usesPhotoRaw || (usesPhotoLog && canShootRaw) ? photoFormat : 0
         let size = photoSize == .full && canShoot48 ? fullPhotoSize : normalPhotoSize
         let angle = rotation?.videoRotationAngleForHorizonLevelCapture ?? 90
@@ -1950,7 +2048,11 @@ final class CameraEngine: NSObject, ObservableObject {
             return
         }
         let isRaw = photo.isRawPhoto
-        DispatchQueue.main.async { [self] in
+        DispatchQueue.main.async { self.photoReady(data, isRaw: isRaw) }
+    }
+
+    private func photoReady(_ data: Data, isRaw: Bool) {
+        do {
             // The camera cannot change until the photo is saved, so this is still the fix of the shot.
             var repair: PhotoRepair?
             if let photoFixer {
@@ -2105,6 +2207,7 @@ final class CameraEngine: NSObject, ObservableObject {
             Diagnostics.shared.note("macro \(near)")
             updateFix()
         }
+        updateNight(device)
         // Enhance needs to know how much grain there is.
         if enhance, !mode.isStill, abs(log2(max(device.iso, 1) / max(fixedISO, 1))) > 0.2 {
             fixedISO = device.iso
@@ -2141,6 +2244,36 @@ final class CameraEngine: NSObject, ObservableObject {
         if autoFocus, abs(focusPosition - device.lensPosition) > 0.015 { focusPosition = device.lensPosition }
     }
 
+    /// Is it so dark that one photo would be grainy? Waits about a second, so a hand in front of the lens changes nothing.
+    private func updateNight(_ device: AVCaptureDevice) {
+        guard mode == .photo, isReady, calibration == .off else {
+            if mode != .photo, isDark { leaveDark() }
+            return
+        }
+        guard !isSaving, countdown == 0, exposureMode == .auto else { return }
+        let seconds = Float(device.exposureDuration.seconds), offset = device.exposureTargetOffset
+        guard seconds.isFinite, seconds > 0, offset.isFinite else { return }
+        let light = device.iso * seconds * pow(2, min(max(-offset, -1), 4))
+        nightLight = isDark ? nightLight * 0.4 + light * 0.6 : light
+        // The other cameras have smaller sensors or darker lenses.
+        let limit: Float = lens == .wide || lens == .wide2x ? 28 : 18
+        if light > limit { darkTicks = min(darkTicks + 1, 4) } else if light < limit * 0.65 { darkTicks = max(darkTicks - 1, 0) }
+        if darkTicks == 4, !isDark, !isMacro {
+            Diagnostics.shared.note(String(format: "dark, light %.0f", light))
+            changeCamera { isDark = true }
+            restMeter.start()
+        } else if darkTicks == 0, isDark {
+            Diagnostics.shared.note(String(format: "no longer dark, light %.0f", light))
+            changeCamera { leaveDark() }
+        }
+    }
+
+    private func leaveDark() {
+        isDark = false
+        darkTicks = 0
+        restMeter.stop()
+    }
+
     private func updateStorage() {
         let free = CameraEngine.freeBytes()
         let bytesPerSecond = Int64(RecordingSettings.bitRate(height: Int(cameraResolution.height), fps: clipRate) / 8)
@@ -2160,6 +2293,14 @@ final class CameraEngine: NSObject, ObservableObject {
         message = nil
         if value == .photo { ai?.fakeWork() }
         isMacro = value == .photo
+    }
+
+    func fakeNight() {
+        fakePhotoMode()
+        ai?.fakeWork(0)
+        isMacro = false
+        isDark = true
+        nightStep = .hold
     }
 
     func fakeShot() {

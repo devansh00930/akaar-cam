@@ -83,6 +83,7 @@ final class PhotoFixer {
         u.enhance = repair.enhance ? 1 : 0
         u.reach = max(width, height) > 6000 ? 2 : 1
 
+        lastHaze = 0
         // Everything that needs the whole picture is decided on a small copy.
         var veil = blank, guide = blank
         var hazeMap: [SIMD3<Float>] = [], hazeWidth = 1, hazeHeight = 1

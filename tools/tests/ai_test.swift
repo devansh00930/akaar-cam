@@ -346,4 +346,25 @@ do {
     print("AI TEST largest difference", worst)
     if worst > 0.012 { fail("processor and graphics chip disagree") }
 }
+// A street at night: the dark must stay dark and calm, and a lamp is no sun.
+do {
+    let photo = CIImage(contentsOf: URL(fileURLWithPath: "build/samples/4.jpg"))!
+    var night = photo.applyingFilter("CIColorMatrix", parameters: ["inputRVector": CIVector(x: 0.34, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: 0.3, z: 0, w: 0), "inputBVector": CIVector(x: 0, y: 0, z: 0.26, w: 0)])
+    for (x, y, r) in [(450.0, 1100.0, 330.0), (1500.0, 900.0, 260.0), (1000.0, 1250.0, 240.0)] {
+        let lamp = CIFilter(name: "CIRadialGradient", parameters: ["inputCenter": CIVector(x: x, y: y), "inputRadius0": r * 0.5, "inputRadius1": r, "inputColor0": CIColor(red: 1, green: 0.95, blue: 0.85), "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: 0)])!.outputImage!
+        night = lamp.composited(over: night)
+    }
+    night = night.cropped(to: photo.extent)
+    let exif: [String: Any] = [kCGImagePropertyExifISOSpeedRatings as String: [1000], kCGImagePropertyExifExposureTime as String: 0.72]
+    for (name, properties) in [("ai_day", [String: Any]()), ("ai_night", [kCGImagePropertyExifDictionary as String: exif])] {
+        guard let (after, result) = try run(name, jpeg(night, properties)) else { fail("night"); continue }
+        let corner = CGRect(x: 1500, y: 40, width: 300, height: 200), large = CGRect(x: 3000, y: 80, width: 600, height: 400)
+        let was = average(night, corner), now = average(after, large)
+        print("AI TEST \(name) dark corner", was, now, "texture", texture(night, corner), texture(after, large))
+        guard name == "ai_night" else { continue }
+        if !result.summary.contains("night") { fail("night was not seen") }
+        if now.sum() > was.sum() * 1.15 + 0.01 { fail("the dark got brighter") }
+        if now.sum() < was.sum() * 0.6 { fail("the dark got black") }
+    }
+}
 print("AI TEST done")

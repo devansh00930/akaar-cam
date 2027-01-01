@@ -108,10 +108,16 @@ final class AIFinisher {
 
             AIFinisher.step?("look")
             lap("look")
+            let exif = plain.properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
+            let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.floatValue ?? 0
+            let seconds = (exif?[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.floatValue ?? 0
+            // ISO times seconds says how little light there was, for one photo and for a night series.
+            // Lamps in the dark look like a sun to the steps below, and opening the shadows would only bring up grain.
+            let isNight = iso * seconds >= 25 && insight.subject != .document
             // 2. Lens spots and haze, on the picture as the sensor saw it.
-            var repair = PhotoRepair(fixer: fixer, fix: fix, dehaze: max(fix.dehaze, 0.25))
+            var repair = PhotoRepair(fixer: fixer, fix: fix, dehaze: isNight ? fix.dehaze * 0.6 : max(fix.dehaze, 0.25))
             // A dark portrait has soft shadows of its own, so there the measuring is more careful.
-            repair.isStrong = insight.subject != .person
+            repair.isStrong = insight.subject != .person && !isNight
             let isLarge = plain.extent.width * plain.extent.height > 16_000_000
             guard let kept = autoreleasepool(invoking: { () -> Stored? in
                 fixer.run(plain, repair: repair, isLight: false).flatMap { stored(CIImage(cgImage: $0).oriented(turn), isExact: !isLarge) }
@@ -123,9 +129,8 @@ final class AIFinisher {
             AIFinisher.step?("fix")
             lap("fix")
             let noise = fixer.noiseLevel(of: plain)
-            let exif = plain.properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
-            let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.floatValue ?? 0
-            let isNoisy = noise > 0.045 || iso >= 640
+            // A night series has a high ISO but hardly any grain left.
+            let isNoisy = noise > 0.045 || (iso >= 640 && !isNight)
             if isPaused() { throw AIError.paused }
 
             // 3. Light and colour. A chosen LUT or edit is stronger than the AI's own taste.
@@ -134,9 +139,9 @@ final class AIFinisher {
             context.clearCaches()
             // Direct sun: hard light with a bright sky and deep shadows. Like HDR+ we darken the bright areas,
             // keep the shadows open and hold the colour, instead of giving back all the light and washing it out.
-            let sun = backlight(smallBefore)
+            let sun = isNight ? 0 : backlight(smallBefore)
             let hazeBack = giveBack(before: smallBefore, after: smallNow) * (1 - 0.6 * sun)
-            var cube = try toneCube(for: smallNow, insight: insight, stops: hazeBack, strength: table == nil ? insight.subject.tone : 0, sun: sun)
+            var cube = try toneCube(for: smallNow, insight: insight, stops: hazeBack, strength: table == nil ? insight.subject.tone * (isNight ? 0.4 : 1) : 0, sun: sun)
             if table == nil, insight.subject != .document {
                 let made = cube ?? AIFinisher.plainCube
                 cube = closer(made, before: smallPixels(smallBefore, 128), after: smallPixels(smallNow, 128), sun: sun, haze: fixer.lastHaze)
@@ -144,7 +149,9 @@ final class AIFinisher {
             let local = sun > 0.03 ? localTone(smallNow, sun: sun) : nil
 
             // 4. Detail. Only the important tiles run the model; the others get a fast upscale.
-            var amount = min(insight.subject.detail + (isNoisy && insight.subject != .document ? 0.15 : 0), 0.85)
+            // From grain the model would paint things that are not there, so in the dark it does less.
+            var amount = min(insight.subject.detail, 0.85)
+            if isNight { amount = min(amount * 0.6, isNoisy ? 0.2 : 0.3) }
             if ProcessInfo.processInfo.thermalState == .critical { amount = 0 }
             if isLarge { amount *= 0.7 }
             AIFinisher.step?("colour")
@@ -154,7 +161,7 @@ final class AIFinisher {
             AIFinisher.step?("detail")
             lap("detail \(usedTiles) tiles")
             // 5. The last touch, like an editor does it. A chosen LUT or edit is stronger.
-            let touch = table == nil && effects.isEmpty ? retouch(pixels, finished.width, finished.height, insight) : nil
+            let touch = table == nil && effects.isEmpty && !isNight ? retouch(pixels, finished.width, finished.height, insight) : nil
             touch?.apply(to: pixels, width: finished.width, height: finished.height)
             lap("retouch")
             let picture = CIImage(cgImage: finished)
@@ -168,6 +175,7 @@ final class AIFinisher {
             var words = [insight.subject.rawValue]
             if fixer.lastHaze > 0.03 { words.append("haze removed") }
             if sun > 0.3 { words.append("sun light") }
+            if isNight { words.append("night") }
             if isNoisy { words.append("noise cleaned") }
             if let touch { words.append(touch.note) }
             let millions = Int((picture.extent.width * picture.extent.height / 1_000_000).rounded())

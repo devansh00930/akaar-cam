@@ -225,7 +225,7 @@ final class AIQueue: ObservableObject {
     }
 
     #if targetEnvironment(simulator)
-    func fakeWork() { waiting = 2 }
+    func fakeWork(_ count: Int = 2) { waiting = count }
     #endif
 
     private static let lutSize = 33

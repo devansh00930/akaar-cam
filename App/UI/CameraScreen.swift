@@ -119,6 +119,7 @@ struct CameraScreen: View {
             panel = .fix
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { engine.fakePhotoMode() }
         case "portrait": DispatchQueue.main.asyncAfter(deadline: .now() + 3) { engine.fakePhotoMode(.portrait) }
+        case "night": DispatchQueue.main.asyncAfter(deadline: .now() + 3) { engine.fakeNight() }
         case "photosettings":
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                 engine.fakePhotoMode()
@@ -250,16 +251,37 @@ struct CameraScreen: View {
                         .frame(maxHeight: .infinity, alignment: .top)
                         .allowsHitTesting(false)
                 }
-                if engine.isMacro {
-                    Label("Macro", systemImage: "camera.macro")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.black)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.yellow, in: Capsule())
-                        .padding(10)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                        .allowsHitTesting(false)
+                VStack(alignment: .trailing, spacing: 8) {
+                    if engine.isMacro {
+                        badge("Macro", "camera.macro", isOn: true)
+                            .allowsHitTesting(false)
+                    }
+                    if engine.canNight {
+                        Button { engine.setNightMode(!engine.nightMode) } label: {
+                            badge(engine.nightMode ? "Night" : "Night off", engine.nightMode ? "moon.fill" : "moon", isOn: engine.nightMode)
+                                .padding(8)
+                                .contentShape(Rectangle())
+                        }
+                        .padding(-8)
+                        .disabled(engine.isSaving)
+                        .accessibilityLabel("Night mode")
+                        .accessibilityValue(engine.nightMode ? "On" : "Off")
+                    }
+                }
+                .padding(10)
+                .padding(.top, engine.showHistogram ? 76 : 0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                if engine.nightStep != .none {
+                    HStack(spacing: 8) {
+                        if engine.nightStep == .hold { Image(systemName: "moon.fill") } else { ProgressView().controlSize(.small).tint(.black) }
+                        Text(engine.nightStep == .hold ? "Hold still" : "Making night photo")
+                    }
+                    .font(.headline)
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(Color.yellow, in: Capsule())
+                    .allowsHitTesting(false)
                 }
                 if engine.isLocked {
                     Text("AE/AF LOCK")
@@ -289,6 +311,15 @@ struct CameraScreen: View {
             }
         }
         .aspectRatio(engine.previewAspect, contentMode: .fit)
+    }
+
+    private func badge(_ text: String, _ icon: String, isOn: Bool) -> some View {
+        Label(text, systemImage: icon)
+            .font(.caption.weight(.bold))
+            .foregroundStyle(isOn ? Color.black : Color.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(isOn ? Color.yellow : Color.black.opacity(0.6), in: Capsule())
     }
 
     private var assistButtons: some View {
