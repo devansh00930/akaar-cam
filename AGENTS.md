@@ -84,3 +84,11 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 - `AIFinisher`: `isNight` (ISO times seconds of the file at least 25) switches off the sun steps, which took lamps for a sun and opened the dark, and lowers AI detail to 0.3 at most. Do not add AI detail because of grain: it paints things that are not there.
 - Test: `tools/tests/night_test.swift`, quick run by a push to the branch `night-check`.
 - Not proven on the iPhone yet: the whole series (times, alignment, how long it takes) and the change of camera in the dark.
+
+## Version 2.6 (2 January 2027): Lush Green and the new log photo
+
+- He showed a log picture and its finished edit that he likes very much ("same log, same colours"). Both were measured against the normal photo of the same scene.
+- Log photo: `LogPhoto.flat` writes the finished photo as Apple Log in Rec. 2020, white at 69 %. It is no longer made from ProRAW (`LogPhoto.make` stays for RAW data only). The live picture uses `LogPhoto.preview`, so it looks like the file. "Also save log" saves both.
+- Look `akaar.lush-green`: `tools/green_look.py` holds the formula and puts it at the end of `looks.bin`. Run it again after `make_luts.py`. It belongs together with vignette 0.7 (`LUTStore.greenVignette`) and `PhotoEffects.adapts`, which makes dark photos brighter first. Brightness is changed with one factor for all colours, else flowers turn pale.
+- `AIFinisher.isGreen`: plants without a sky get the look by themselves. Switch: Settings > Green look for plants.
+- Test: `tools/tests/look_test.swift`. His own photos are not in the repo, because it is public.

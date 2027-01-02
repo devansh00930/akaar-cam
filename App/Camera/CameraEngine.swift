@@ -1744,9 +1744,9 @@ final class CameraEngine: NSObject, ObservableObject {
     /// Makes a small picture of the current scene with each LUT applied.
     func makeThumbnails(for looks: [Look], completion: @escaping ([String: CGImage]) -> Void) {
         let natural = luts.natural.flatMap { luts.table(for: $0) }
-        let jobs = looks.compactMap { look in luts.table(for: look).map { (look.id, $0) } }
+        let jobs = looks.compactMap { look in luts.table(for: look).map { (look.id, $0) } }, log = mode.isStill ? LogPhoto.preview : nil
         sampleScene { scene in
-            var images: [String: CGImage] = ["log": scene.image(with: mode.isStill ? LogPhoto.preview : nil), "none": scene.image(with: natural)].compactMapValues { $0 }
+            var images: [String: CGImage] = ["log": scene.image(with: log), "none": scene.image(with: natural)].compactMapValues { $0 }
             for (id, table) in jobs { images[id] = scene.image(with: table) }
             DispatchQueue.main.async { completion(images) }
         }

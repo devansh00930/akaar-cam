@@ -115,7 +115,9 @@ final class AIFinisher {
             // ISO times seconds says how little light there was, for one photo and for a night series.
             // Lamps in the dark look like a sun to the steps below, and opening the shadows would only bring up grain.
             let isNight = iso * seconds >= 25 && insight.subject != .document
+            // Made for leaves and flowers close up. A sky would get too dark.
             let isGreen = plantLook != nil && table == nil && given.isEmpty && insight.subject == .plant && !isNight
+                && !insight.labels.contains { $0.hasPrefix("sky ") || $0.hasPrefix("blue_sky ") }
             var effects = given
             if isGreen {
                 effects.vignette = 0.7

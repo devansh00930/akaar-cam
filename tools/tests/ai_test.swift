@@ -375,7 +375,8 @@ do {
                                 offset: pack.looks.first { $0.id == "akaar.lush-green" }!.offset)
     for (i, n) in [6, 7, 4].enumerated() {
         guard let file = try? Data(contentsOf: URL(fileURLWithPath: "build/samples/\(n).jpg")), let (_, result) = try run("ai_green\(i + 1)", file, plantLook: green) else { print("AI TEST no sample \(n)"); continue }
-        let isPlant = result.summary.hasPrefix("Plant")
+        // 6 is a tree in front of the sky, 7 a flower close up.
+        let isPlant = n == 7
         print("AI TEST green", n, result.summary)
         if isPlant != result.summary.contains("lush green") { fail("the green look is on the wrong photo") }
     }

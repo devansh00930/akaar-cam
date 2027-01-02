@@ -50,12 +50,11 @@ enum PhotoGrader {
 
     /// Brighter middle tones, black and white stay.
     private static func lifted(_ c: SIMD3<Float>, _ k: Float) -> SIMD3<Float> {
-        func one(_ v: Float) -> Float {
-            let x = v <= 0.04045 ? v / 12.92 : powf((v + 0.055) / 1.055, 2.4)
-            let y = k * x / (1 + (k - 1) * x)
-            return y <= 0.0031308 ? y * 12.92 : 1.055 * powf(y, 1 / 2.4) - 0.055
-        }
-        return SIMD3(one(c.x), one(c.y), one(c.z))
+        func light(_ v: Float) -> Float { v <= 0.04045 ? v / 12.92 : powf((v + 0.055) / 1.055, 2.4) }
+        func shown(_ y: Float) -> Float { y <= 0.0031308 ? y * 12.92 : 1.055 * powf(y, 1 / 2.4) - 0.055 }
+        // The same factor for all three, or strong colours would turn pale.
+        let gain = k / (1 + (k - 1) * light(c.max()))
+        return SIMD3(shown(light(c.x) * gain), shown(light(c.y) * gain), shown(light(c.z) * gain))
     }
 
     /// How much light a photo needs to be as bright as the one that the green look was made from.
@@ -69,7 +68,10 @@ enum PhotoGrader {
         var light: [Float] = []
         for i in 0..<(n * n) { light.append(0.2126 * pixels[i * 4] + 0.7152 * pixels[i * 4 + 1] + 0.0722 * pixels[i * 4 + 2]) }
         light.sort()
-        return min(max(powf(0.319 / max(light[n * n / 2], 0.001), 0.7), 1), 2.6)
+        // A bright flower in front of a dark background needs less than the middle of the picture says.
+        let middle = min(max(powf(0.319 / max(light[n * n / 2], 0.001), 0.7), 1), 2.6)
+        let bright = min(powf(0.60 / max(light[n * n * 9 / 10], 0.001), 0.7), 2.6)
+        return max(1, min(middle, (middle * bright).squareRoot()))
     }
 
     static func grade(_ photo: Data, table: LUTTable?, strength: Float, effects: PhotoEffects = PhotoEffects(),
