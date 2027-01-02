@@ -67,13 +67,14 @@ extension SettingsSheet {
             if !engine.photoLog || engine.simple {
                 Toggle("Also save log", isOn: Binding(get: { engine.logCopy }, set: { engine.setLogCopy($0) }))
             }
+            Toggle("Mirror selfies", isOn: Binding(get: { engine.mirrorSelfies }, set: { engine.setMirrorSelfies($0) }))
             Toggle("Green look for plants", isOn: Binding(get: { engine.greenPlants }, set: { engine.setGreenPlants($0) }))
             Toggle("Night mode", isOn: Binding(get: { engine.nightMode }, set: { engine.setNightMode($0) }))
             Toggle("Auto macro", isOn: Binding(get: { engine.autoMacro }, set: { engine.setAutoMacro($0) }))
             if engine.hasFlash { Toggle("Flash", isOn: $engine.flashOn) }
             timerPicker
         } footer: {
-            Text("Also save log: every photo is saved twice, finished and as flat log. Green look for plants: AI Enhance gives leaves and flowers the Lush Green look. Night mode: in the dark the app takes several photos and puts them together into one clean 12 MP photo. Hold still for about a second. Auto macro: the 1x camera takes sharp close-ups with the 0.5x lens. Not with 48 MP, ProRAW or Log. 48 MP works on the 1x camera. ProRAW is saved without a LUT. Log photo: flat 10-bit picture in Apple Log, for grading.")
+            Text("Mirror selfies: front photos are saved as you see them on the screen. Also save log: every photo is saved twice, finished and as flat log. Green look for plants: AI Enhance gives leaves and flowers the Lush Green look. Night mode: in the dark the app takes several photos and puts them together into one clean 12 MP photo. Hold still for about a second. Auto macro: the 1x camera takes sharp close-ups with the 0.5x lens. Not with 48 MP, ProRAW or Log. 48 MP works on the 1x camera. ProRAW is saved without a LUT. Log photo: flat 10-bit picture in Apple Log, for grading.")
         }
     }
 

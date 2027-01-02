@@ -100,3 +100,9 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 - Green look: as strong as there is green in the photo (`PhotoGrader.measure`), 55 % at least. With little green, whites stay white and the vignette is weaker.
 - Against the sun: the darkest walls open a little more, without extra contrast or strong colours. AI detail fades out in the dark (it made bricks look like wood).
 - Test: `tools/tests/progress_test.swift`, `look_test.swift` (floor).
+
+## Version 2.8 (2 January 2027): selfies
+
+- Front photos were saved unmirrored, while the live picture is mirrored. His iPhone saves them mirrored, so he saw his face turned around. `CameraEngine.turn` sets mirroring on the photo connection, switch: Settings > Mirror selfies (on). iOS writes it into the orientation of the file (5, 7, 2, 4). Videos stay unmirrored.
+- Skin: `toneCube` takes the skin colour from the camera photo and not from the one after haze removal. Measured on his selfies: red to green was 1.23 in the app and 1.28 in the iPhone photo.
+- Test: `look_test.swift` (mirrored), `ai_test.swift` (ai_mirror).

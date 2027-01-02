@@ -150,7 +150,7 @@ final class AIFinisher {
             // keep the shadows open and hold the colour, instead of giving back all the light and washing it out.
             let sun = isNight || isGreen ? 0 : backlight(smallBefore)
             let hazeBack = giveBack(before: smallBefore, after: smallNow) * (1 - 0.6 * sun)
-            var cube = try toneCube(for: smallNow, insight: insight, stops: hazeBack, strength: table == nil && !isGreen ? insight.subject.tone * (isNight ? 0.4 : 1) : 0, sun: sun)
+            var cube = try toneCube(for: smallNow, camera: smallBefore, insight: insight, stops: hazeBack, strength: table == nil && !isGreen ? insight.subject.tone * (isNight ? 0.4 : 1) : 0, sun: sun)
             if table == nil, insight.subject != .document {
                 let made = cube ?? AIFinisher.plainCube
                 cube = closer(made, before: smallPixels(smallBefore, 128), after: smallPixels(smallNow, 128), sun: sun, haze: fixer.lastHaze)
@@ -755,7 +755,7 @@ final class AIFinisher {
         return low + (high - low) * f.z
     }
 
-    private func toneCube(for photo: CIImage, insight: PhotoInsight, stops: Float, strength: Float, sun: Float) throws -> [Float]? {
+    private func toneCube(for photo: CIImage, camera: CIImage, insight: PhotoInsight, stops: Float, strength: Float, sun: Float) throws -> [Float]? {
         let size = 33 * 33 * 33
         guard strength > 0 || stops > 0.01 || sun > 0.02 else { return nil }
         let small = smallPixels(photo, 256).map { AIFinisher.brighter($0, stops) }
@@ -777,11 +777,16 @@ final class AIFinisher {
         // A face keeps its own brightness and skin colour.
         var gamma: Float = 1, tint = SIMD3<Float>.one
         if !table.isEmpty, let face = insight.faces.max(by: { $0.width < $1.width }) {
-            var before: [SIMD3<Float>] = []
+            // The skin of the camera photo is the right one: haze removal already makes it a little green.
+            var before: [SIMD3<Float>] = [], real: [SIMD3<Float>] = []
+            let own = smallPixels(camera, 256)
             for y in 0..<256 {
                 for x in 0..<256 {
                     let u = (CGFloat(x) + 0.5) / 256, v = 1 - (CGFloat(y) + 0.5) / 256
-                    if face.insetBy(dx: face.width * 0.15, dy: face.height * 0.1).contains(CGPoint(x: u, y: v)) { before.append(small[y * 256 + x]) }
+                    if face.insetBy(dx: face.width * 0.15, dy: face.height * 0.1).contains(CGPoint(x: u, y: v)) {
+                        before.append(small[y * 256 + x])
+                        real.append(own[y * 256 + x])
+                    }
                 }
             }
             if before.count > 8 {
@@ -790,11 +795,11 @@ final class AIFinisher {
                     let part = sorted[(sorted.count / 3)..<max(sorted.count * 2 / 3, sorted.count / 3 + 1)]
                     return part.reduce(.zero, +) / Float(part.count)
                 }
-                let a = middle(before), b = middle(before.map(toned))
+                let a = middle(real), b = middle(before.map(toned))
                 let la = (a * AIFinisher.weights).sum(), lb = (b * AIFinisher.weights).sum()
-                if lb < la, lb > 0.02, la < 0.95 { gamma = min(max(log(la * 1.02) / log(lb), 0.75), 1) }
+                if lb < la, lb > 0.02, la < 0.95 { gamma = min(max(log(min(la * 1.05, 0.97)) / log(lb), 0.75), 1) }
                 if a.y > 0.03, b.y > 0.03, b.x > 0.03, b.z > 0.02 {
-                    let red = pow((a.x / a.y) / (b.x / b.y), 0.8), blue = pow((a.z / a.y) / (b.z / b.y), 0.8)
+                    let red = pow((a.x / a.y) / (b.x / b.y), 0.95), blue = pow((a.z / a.y) / (b.z / b.y), 0.95)
                     tint = SIMD3(min(max(red, 0.9), 1.1), 1, min(max(blue, 0.85), 1.2))
                 }
             }

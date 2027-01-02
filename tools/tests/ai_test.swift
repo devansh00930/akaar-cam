@@ -381,4 +381,17 @@ do {
         if isPlant != result.summary.contains("lush green") { fail("the green look is on the wrong photo") }
     }
 }
+// A mirrored selfie: every quarter of the result has to belong to the same quarter of the photo.
+do {
+    let data = jpeg(CIImage(contentsOf: URL(fileURLWithPath: "build/samples/4.jpg"))!, [kCGImagePropertyOrientation as String: 5])
+    if let (after, _) = try run("ai_mirror", data) {
+        let before = CIImage(data: data, options: [.applyOrientationProperty: true])!, e = before.extent, f = after.extent
+        func quarters(_ i: CIImage, _ r: CGRect) -> [Float] {
+            [(0.0, 0.0), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5)].map { average(i, CGRect(x: r.minX + r.width * $0.0, y: r.minY + r.height * $0.1, width: r.width / 2, height: r.height / 2)).sum() / 3 }
+        }
+        let a = quarters(before, e), b = quarters(after, f)
+        print("AI TEST mirrored", e.size, f.size, a, b)
+        if abs(e.width / e.height - f.width / f.height) > 0.02 || a.indices.sorted(by: { a[$0] < a[$1] }) != b.indices.sorted(by: { b[$0] < b[$1] }) { fail("the mirrored photo is turned") }
+    } else { fail("mirrored") }
+}
 print("AI TEST done")

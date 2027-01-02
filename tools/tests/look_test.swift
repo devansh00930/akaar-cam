@@ -18,13 +18,13 @@ guard let item = pack.looks.first(where: { $0.id == "akaar.lush-green" }) else {
 let table = LUTTable.packed(size: pack.size, data: try Data(contentsOf: URL(fileURLWithPath: "App/Resources/looks.bin")), offset: item.offset)
 
 /// 12 patches of 100 points, as a photo that is turned like those of the phone.
-func photo(_ gain: Float = 1) -> Data {
+func photo(_ gain: Float = 1, turn: Int = 6) -> Data {
     var bytes = [UInt8](repeating: 255, count: 400 * 300 * 4)
     for y in 0..<300 { for x in 0..<400 { let c = colours[y / 100 * 4 + x / 100] * gain * 255 + 0.5; for k in 0..<3 { bytes[(y * 400 + x) * 4 + k] = UInt8(c[k]) } } }
     let image = CGImage(width: 400, height: 300, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 1600, space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
                         provider: CGDataProvider(data: Data(bytes) as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
     let data = NSMutableData(), d = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)!
-    CGImageDestinationAddImage(d, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+    CGImageDestinationAddImage(d, image, [kCGImagePropertyOrientation: turn] as CFDictionary)
     CGImageDestinationFinalize(d)
     return data as Data
 }
@@ -68,3 +68,25 @@ effects.vignette = PhotoEffects.greenVignette
 let floor = read(PhotoGrader.grade(floorPhoto(), table: table, strength: 1, effects: effects)), full = read(PhotoGrader.grade(floorPhoto(), table: table, strength: 1))
 print("LOOK TEST floor grey", floor[5], "was", full[5], "white", floor[2], "was", full[2], "leaf", floor[4],
       floor[2].min() > 0.82 && abs(floor[5].x - floor[5].z) < 0.03 && floor[5].y > full[5].y && floor[4].y > floor[4].x * 1.3 ? "OK" : "error")
+// Selfies are mirrored through the direction in the file. They have to come out like that, with the right place for every colour.
+func places(_ image: CIImage) -> [SIMD3<Float>] {
+    let e = image.extent, w = Int(e.width), h = Int(e.height)
+    var v = [Float](repeating: 0, count: w * h * 4)
+    context.render(image, toBitmap: &v, rowBytes: w * 16, bounds: e, format: .RGBAf, colorSpace: space)
+    var out: [SIMD3<Float>] = []
+    for y in stride(from: 50, to: h, by: 100) { for x in stride(from: 50, to: w, by: 100) { let i = (y * w + x) * 4; out.append(SIMD3(v[i], v[i + 1], v[i + 2])) } }
+    return out
+}
+for turn in [5, 7, 2, 4] {
+    let data = photo(turn: turn), wanted = places(CIImage(data: data, options: [.applyOrientationProperty: true])!)
+    guard let plain = PhotoGrader.grade(data, table: nil, strength: 1), let log = LogPhoto.flat(from: data) else { print("LOOK TEST error mirrored", turn); continue }
+    let a = places(CIImage(data: plain)!), b = places(CIImage(data: log)!)
+    let worst = a.count == wanted.count ? zip(a, wanted).map { let d = $0 - $1; return max(abs(d.x), abs(d.y), abs(d.z)) }.max()! : 9
+    // Log is flat, so only the order of the colours is compared there.
+    let same = b.count == wanted.count && zip(b, wanted).allSatisfy { got, c in
+        let i = colours.indices.min { let p = colours[$0] - c, q = colours[$1] - c; return (p * p).sum() < (q * q).sum() }!
+        let d = got - logged[i]
+        return max(abs(d.x), abs(d.y), abs(d.z)) < 0.03
+    }
+    print("LOOK TEST mirrored", turn, worst, same, worst < 0.04 && same ? "OK" : "error")
+}

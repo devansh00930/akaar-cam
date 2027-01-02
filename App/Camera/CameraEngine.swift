@@ -41,6 +41,7 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published private(set) var autoMacro: Bool          // 1x photos take the 0.5x lens when something is too near
     @Published private(set) var isMacro = false          // it does so right now
     @Published private(set) var greenPlants: Bool        // the AI gives plants the green look
+    @Published private(set) var mirrorSelfies: Bool      // front photos look like the live picture, as in a mirror
     @Published private(set) var logCopy: Bool            // a flat log photo is saved next to the normal one
     @Published private(set) var nightMode: Bool          // in the dark, photos are made from a series
     @Published private(set) var isDark = false
@@ -219,6 +220,7 @@ final class CameraEngine: NSObject, ObservableObject {
         nightMode = defaults.object(forKey: "nightMode") as? Bool ?? true
         greenPlants = defaults.object(forKey: "greenPlants") as? Bool ?? true
         logCopy = defaults.bool(forKey: "logCopy")
+        mirrorSelfies = defaults.object(forKey: "mirrorSelfies") as? Bool ?? true
         let savedSlow = defaults.integer(forKey: "slowRate")
         slowRate = slowMotionRates.contains(savedSlow) ? savedSlow : 120
         let savedInterval = defaults.double(forKey: "lapseInterval")
@@ -588,6 +590,19 @@ final class CameraEngine: NSObject, ObservableObject {
         greenPlants = value
         UserDefaults.standard.set(value, forKey: "greenPlants")
         ai?.plantLook = value ? luts.green.flatMap { luts.table(for: $0) } : nil
+    }
+
+    func setMirrorSelfies(_ value: Bool) {
+        mirrorSelfies = value
+        UserDefaults.standard.set(value, forKey: "mirrorSelfies")
+    }
+
+    /// Call on the session queue before a photo. iOS writes both into the direction of the file, the pixels stay as the sensor saw them.
+    private func turn(_ connection: AVCaptureConnection, _ angle: CGFloat, mirrored: Bool) {
+        if connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
+        guard connection.isVideoMirroringSupported else { return }
+        connection.automaticallyAdjustsVideoMirroring = false
+        connection.isVideoMirrored = mirrored
     }
 
     func setLogCopy(_ value: Bool) {
@@ -1990,8 +2005,9 @@ final class CameraEngine: NSObject, ObservableObject {
             }
         }
         nightCamera = camera
+        let mirrored = lens == .front && mirrorSelfies
         sessionQueue.async { [self] in
-            if let connection = photoOutput.connection(with: .video), connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
+            if let connection = photoOutput.connection(with: .video) { turn(connection, angle, mirrored: mirrored) }
             camera.start()
         }
         return true
@@ -2014,13 +2030,13 @@ final class CameraEngine: NSObject, ObservableObject {
         let raw = usesPhotoRaw ? photoFormat : 0
         let size = photoSize == .full && canShoot48 ? fullPhotoSize : normalPhotoSize
         let angle = rotation?.videoRotationAngleForHorizonLevelCapture ?? 90
-        let flash = flashOn && hasFlash
+        let flash = flashOn && hasFlash, mirrored = lens == .front && mirrorSelfies
         sessionQueue.async { [self] in
             guard session.isRunning, let connection = photoOutput.connection(with: .video), connection.isActive else {
                 DispatchQueue.main.async { self.saveEnded("The camera is not ready yet.") }
                 return
             }
-            if connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
+            turn(connection, angle, mirrored: mirrored)
             let settings: AVCapturePhotoSettings
             if raw != 0, photoOutput.availableRawPhotoPixelFormatTypes.contains(raw) {
                 settings = AVCapturePhotoSettings(rawPixelFormatType: raw)
