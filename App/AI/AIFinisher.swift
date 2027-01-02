@@ -84,7 +84,8 @@ final class AIFinisher {
     }
 
     /// `isPaused` is asked all the time: iOS gives no graphics to an app in the background.
-    func finish(_ photo: Data, fix: LensFix, table: LUTTable?, effects: PhotoEffects,
+    /// `plantLook` is used for leaves and flowers when there is no LUT and no edit.
+    func finish(_ photo: Data, fix: LensFix, table: LUTTable?, effects given: PhotoEffects, plantLook: LUTTable? = nil,
                 isPaused: () -> Bool = { false }, progress: (Double) -> Void = { _ in }) throws -> Result {
         resetUnits()
         return try autoreleasepool {
@@ -114,6 +115,12 @@ final class AIFinisher {
             // ISO times seconds says how little light there was, for one photo and for a night series.
             // Lamps in the dark look like a sun to the steps below, and opening the shadows would only bring up grain.
             let isNight = iso * seconds >= 25 && insight.subject != .document
+            let isGreen = plantLook != nil && table == nil && given.isEmpty && insight.subject == .plant && !isNight
+            var effects = given
+            if isGreen {
+                effects.vignette = 0.7
+                effects.adapts = true
+            }
             // 2. Lens spots and haze, on the picture as the sensor saw it.
             var repair = PhotoRepair(fixer: fixer, fix: fix, dehaze: isNight ? fix.dehaze * 0.6 : max(fix.dehaze, 0.25))
             // A dark portrait has soft shadows of its own, so there the measuring is more careful.
@@ -139,9 +146,9 @@ final class AIFinisher {
             context.clearCaches()
             // Direct sun: hard light with a bright sky and deep shadows. Like HDR+ we darken the bright areas,
             // keep the shadows open and hold the colour, instead of giving back all the light and washing it out.
-            let sun = isNight ? 0 : backlight(smallBefore)
+            let sun = isNight || isGreen ? 0 : backlight(smallBefore)
             let hazeBack = giveBack(before: smallBefore, after: smallNow) * (1 - 0.6 * sun)
-            var cube = try toneCube(for: smallNow, insight: insight, stops: hazeBack, strength: table == nil ? insight.subject.tone * (isNight ? 0.4 : 1) : 0, sun: sun)
+            var cube = try toneCube(for: smallNow, insight: insight, stops: hazeBack, strength: table == nil && !isGreen ? insight.subject.tone * (isNight ? 0.4 : 1) : 0, sun: sun)
             if table == nil, insight.subject != .document {
                 let made = cube ?? AIFinisher.plainCube
                 cube = closer(made, before: smallPixels(smallBefore, 128), after: smallPixels(smallNow, 128), sun: sun, haze: fixer.lastHaze)
@@ -166,7 +173,7 @@ final class AIFinisher {
             lap("retouch")
             let picture = CIImage(cgImage: finished)
             if isPaused() { throw AIError.paused }
-            guard let data = PhotoGrader.finish(picture, finished: finished, original: photo, properties: plain.properties, table: table, strength: 1,
+            guard let data = PhotoGrader.finish(picture, finished: finished, original: photo, properties: plain.properties, table: isGreen ? plantLook : table, strength: 1,
                                                 effects: effects, quality: 0.9, context: context, pixels: pixels),
                   !isPaused() else { throw isPaused() ? AIError.paused : AIError.failed }
             context.clearCaches()
@@ -178,6 +185,7 @@ final class AIFinisher {
             if isNight { words.append("night") }
             if isNoisy { words.append("noise cleaned") }
             if let touch { words.append(touch.note) }
+            if isGreen { words.append("lush green") }
             let millions = Int((picture.extent.width * picture.extent.height / 1_000_000).rounded())
             words.append("\(millions) MP")
             if effects.stop > 0 { words.append(PortraitBlur.foundNothing ? "no blur, nothing found to keep sharp" : "portrait") }

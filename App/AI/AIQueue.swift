@@ -16,6 +16,13 @@ final class AIQueue: ObservableObject {
     var isHeld: () -> Bool = { false }
     var spotGain: ((String) -> MTLTexture?)?
 
+    /// The look for leaves and flowers, nil = off.
+    var plantLook: LUTTable? {
+        get { lock.lock(); defer { lock.unlock() }; return green }
+        set { lock.lock(); green = newValue; lock.unlock() }
+    }
+    private var green: LUTTable?            // lock
+
     private struct Ticket: Codable {
         var lens: String?
         var scale: [Float] = [1, 1]
@@ -24,6 +31,7 @@ final class AIQueue: ObservableObject {
         var effects: [Float] = [0, 0, 0]
         var stop: Float?            // optional: photos stored by an older version do not have it
         var focus: [Float]?
+        var adapts: Bool?
     }
 
     private struct Job {
@@ -186,6 +194,7 @@ final class AIQueue: ObservableObject {
                     effects = PhotoEffects(sharpen: ticket.effects[0], vignette: ticket.effects[1], blur: ticket.effects[2])
                 }
                 effects.stop = ticket.stop ?? 0
+                effects.adapts = ticket.adapts ?? false
                 if let focus = ticket.focus, focus.count == 2 { effects.focus = SIMD2(focus[0], focus[1]) }
                 if let lens = ticket.lens, ticket.spot > 0, ticket.scale.count == 2, let gain = spotGain?(lens) {
                     fix.gain = gain
@@ -204,7 +213,7 @@ final class AIQueue: ObservableObject {
         let name = String(format: "%.0f-%@", Date().timeIntervalSince1970 * 1000, String(UUID().uuidString.prefix(6)))
         let ticket = Ticket(lens: lens, scale: [fix.uniforms.scale.x, fix.uniforms.scale.y], spot: fix.gain == nil ? 0 : fix.uniforms.spot,
                             dehaze: fix.dehaze, effects: [effects.sharpen, effects.vignette, effects.blur],
-                            stop: effects.stop > 0 ? effects.stop : nil, focus: effects.focus.map { [$0.x, $0.y] })
+                            stop: effects.stop > 0 ? effects.stop : nil, focus: effects.focus.map { [$0.x, $0.y] }, adapts: effects.adapts ? true : nil)
         do {
             // The photo comes last: without it the rest is ignored after a restart.
             if let table { try AIQueue.pack(table).write(to: folder.appendingPathComponent(name + ".lut"), options: .atomic) }
@@ -275,7 +284,7 @@ final class AIQueue: ObservableObject {
             let began = Date()
             do {
                 let result = try guarded {
-                    try self.finisher.finish(data, fix: job.fix, table: self.table(job.name), effects: job.effects, isPaused: { self.isPaused },
+                    try self.finisher.finish(data, fix: job.fix, table: self.table(job.name), effects: job.effects, plantLook: self.plantLook, isPaused: { self.isPaused },
                                              progress: { self.moved($0) })
                 }
                 Diagnostics.shared.note(String(format: "AI %.1f s, %@: %@ | %@ | %d faces, %d text", Date().timeIntervalSince(began), self.finisher.engineName, result.summary,

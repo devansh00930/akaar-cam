@@ -33,6 +33,47 @@ enum LogPhoto {
         }
     }
 
+    /// The finished photo as log: clean and with the iPhone's own light, white is at 69 %. The same numbers as Apple Log in Rec. 2020.
+    static func flat(from photo: Data, repair: PhotoRepair? = nil) -> Data? {
+        autoreleasepool {
+            guard let plain = CIImage(data: photo) else { return nil }
+            let turn = CGImagePropertyOrientation(rawValue: (plain.properties[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 1) ?? .up
+            var image = plain
+            if let repair, repair.isActive {
+                guard let fixed = repair.fixer.run(plain, repair: repair, isLight: false) else { return nil }
+                image = CIImage(cgImage: fixed)
+            }
+            guard let picture = encode(image.oriented(turn)) else { return nil }
+            return write(CIImage(cgImage: picture), properties: plain.properties)
+        }
+    }
+
+    /// For the live picture: from the log of the preview to the log that `flat` saves.
+    static let preview: LUTTable = {
+        let n = 33, a: Float = 3.2179972, b: Float = 0.3488713
+        func back(_ p: Float) -> Float { p >= 0.20855 ? exp2((p - 0.69336945) / 0.08550479) - 0.00964052 : (max(p, 0) / 47.28711236).squareRoot() - 0.05641088 }
+        func code(_ light: Float) -> Float {
+            let d = max(light + 0.05641088, 0)
+            return light >= 0.01 ? 0.08550479 * log2(light + 0.00964052) + 0.69336945 : 47.28711236 * d * d
+        }
+        /// Light of the scene -> normal picture -> light of the normal picture
+        func shown(_ scene: Float) -> Float {
+            let x = powf(max(scene, 0), 1 / 1.1363636), v = min(x * (a + b) / (a * (b + x)), 1)
+            return v <= 0.04045 ? v / 12.92 : powf((v + 0.055) / 1.055, 2.4)
+        }
+        var rgb: [Float] = []
+        rgb.reserveCapacity(n * n * n * 3)
+        for i in 0..<(n * n * n) {
+            let wide = SIMD3(back(Float(i % n) / 32), back(Float(i / n % n) / 32), back(Float(i / n / n) / 32))
+            let c = SIMD3(shown((wide * SIMD3(1.660491, -0.587641, -0.072850)).sum()), shown((wide * SIMD3(-0.124550, 1.132900, -0.008349)).sum()),
+                          shown((wide * SIMD3(-0.018151, -0.100579, 1.118730)).sum()))
+            rgb.append(code((c * SIMD3(0.627404, 0.329283, 0.043313)).sum()))
+            rgb.append(code((c * SIMD3(0.069097, 0.919540, 0.011362)).sum()))
+            rgb.append(code((c * SIMD3(0.016392, 0.088013, 0.895595)).sum()))
+        }
+        return .float(size: n, rgb: rgb)
+    }()
+
     /// How many stops the finished photo is brighter than the plain light in the file.
     static func brightness(of dng: Data, like plain: CIRAWFilter) -> Float {
         guard let finished = CIRAWFilter(imageData: dng, identifierHint: "com.adobe.raw-image"),

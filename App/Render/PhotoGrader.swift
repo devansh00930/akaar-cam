@@ -14,6 +14,9 @@ struct PhotoEffects {
     var stop: Float = 0
     var focus: SIMD2<Float>?
 
+    /// Dark photos are made brighter before the LUT, for looks that were made from a bright one.
+    var adapts = false
+
     /// Without Portrait, which comes after everything else.
     var isEmpty: Bool { sharpen == 0 && vignette == 0 && blur == 0 }
 }
@@ -24,7 +27,7 @@ enum PhotoGrader {
     private static let shared = CIContext(options: [.cacheIntermediates: false])
 
     /// A cube that takes a normal photo colour and returns the graded one (RGBA floats, red fastest).
-    static func cube(for table: LUTTable, strength: Float) -> [Float] {
+    static func cube(for table: LUTTable, strength: Float, lift: Float = 1) -> [Float] {
         let n = cubeSize
         var normal: [SIMD3<Float>] = []
         normal.reserveCapacity(n * n * n)
@@ -35,7 +38,7 @@ enum PhotoGrader {
                 }
             }
         }
-        let graded = table.apply(to: normal.map { ThumbnailScene.normalToLog($0) })
+        let graded = table.apply(to: normal.map { ThumbnailScene.normalToLog(lift > 1 ? lifted($0, lift) : $0) })
         var values: [Float] = []
         values.reserveCapacity(n * n * n * 4)
         for (before, after) in zip(normal, graded) {
@@ -43,6 +46,30 @@ enum PhotoGrader {
             values += [color.x, color.y, color.z, 1]
         }
         return values
+    }
+
+    /// Brighter middle tones, black and white stay.
+    private static func lifted(_ c: SIMD3<Float>, _ k: Float) -> SIMD3<Float> {
+        func one(_ v: Float) -> Float {
+            let x = v <= 0.04045 ? v / 12.92 : powf((v + 0.055) / 1.055, 2.4)
+            let y = k * x / (1 + (k - 1) * x)
+            return y <= 0.0031308 ? y * 12.92 : 1.055 * powf(y, 1 / 2.4) - 0.055
+        }
+        return SIMD3(one(c.x), one(c.y), one(c.z))
+    }
+
+    /// How much light a photo needs to be as bright as the one that the green look was made from.
+    static func lift(for image: CIImage, context: CIContext) -> Float {
+        let e = image.extent, n = 64
+        guard e.width > 64, e.height > 64, let linear = CGColorSpace(name: CGColorSpace.linearSRGB) else { return 1 }
+        let small = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+            .transformed(by: CGAffineTransform(scaleX: CGFloat(n) / e.width, y: CGFloat(n) / e.height))
+        var pixels = [Float](repeating: 0, count: n * n * 4)
+        context.render(small, toBitmap: &pixels, rowBytes: n * 16, bounds: CGRect(x: 0, y: 0, width: n, height: n), format: .RGBAf, colorSpace: linear)
+        var light: [Float] = []
+        for i in 0..<(n * n) { light.append(0.2126 * pixels[i * 4] + 0.7152 * pixels[i * 4 + 1] + 0.0722 * pixels[i * 4 + 2]) }
+        light.sort()
+        return min(max(powf(0.319 / max(light[n * n / 2], 0.001), 0.7), 1), 2.6)
     }
 
     static func grade(_ photo: Data, table: LUTTable?, strength: Float, effects: PhotoEffects = PhotoEffects(),
@@ -69,6 +96,7 @@ enum PhotoGrader {
         let context = given ?? shared
         guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         var output = image
+        let lift = effects.adapts && table != nil ? PhotoGrader.lift(for: image, context: context) : 1
         if effects.blur > 0 { output = blurBackground(output, amount: effects.blur, context: context) }
         if effects.sharpen > 0 {
             output = output.applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": 0.9 * effects.sharpen,
@@ -77,7 +105,7 @@ enum PhotoGrader {
         if effects.vignette > 0 { output = darkenEdges(output, amount: effects.vignette) }
         if let table {
             guard let filter = CIFilter(name: "CIColorCubeWithColorSpace") else { return nil }
-            let values = cube(for: table, strength: strength)
+            let values = cube(for: table, strength: strength, lift: lift)
             let data = values.withUnsafeBufferPointer { Data(buffer: $0) }
             filter.setValue(cubeSize, forKey: "inputCubeDimension")
             filter.setValue(data, forKey: "inputCubeData")

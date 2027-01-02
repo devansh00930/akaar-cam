@@ -55,10 +55,10 @@ func sheet(_ before: CIImage, _ after: CIImage, _ name: String) {
 }
 
 @discardableResult
-func run(_ name: String, _ photo: Data, fix: LensFix = LensFix()) throws -> (CIImage, AIFinisher.Result)? {
+func run(_ name: String, _ photo: Data, fix: LensFix = LensFix(), plantLook: LUTTable? = nil) throws -> (CIImage, AIFinisher.Result)? {
     let before = moved(CIImage(data: photo, options: [.applyOrientationProperty: true])!)
     let began = Date()
-    let result = try finisher.finish(photo, fix: fix, table: nil, effects: PhotoEffects())
+    let result = try finisher.finish(photo, fix: fix, table: nil, effects: PhotoEffects(), plantLook: plantLook)
     let after = CIImage(data: result.data, options: [.applyOrientationProperty: true])!
     print("AI TEST \(name): \(result.summary) | \(result.insight.labels.joined(separator: " ")) | \(result.insight.faces.count) faces, \(result.insight.text.count) text |",
           Int(after.extent.width), Int(after.extent.height), String(format: "%.1f s, %.1f MB", Date().timeIntervalSince(began), Double(result.data.count) / 1e6))
@@ -365,6 +365,19 @@ do {
         if !result.summary.contains("night") { fail("night was not seen") }
         if now.sum() > was.sum() * 1.15 + 0.01 { fail("the dark got brighter") }
         if now.sum() < was.sum() * 0.6 { fail("the dark got black") }
+    }
+}
+// Plants get the green look by themselves, other photos do not.
+do {
+    struct Pack: Decodable { struct Item: Decodable { let id: String; let offset: Int }; let size: Int; let looks: [Item] }
+    let pack = try JSONDecoder().decode(Pack.self, from: Data(contentsOf: URL(fileURLWithPath: "App/Resources/looks.json")))
+    let green = LUTTable.packed(size: pack.size, data: try Data(contentsOf: URL(fileURLWithPath: "App/Resources/looks.bin")),
+                                offset: pack.looks.first { $0.id == "akaar.lush-green" }!.offset)
+    for (i, n) in [6, 7, 4].enumerated() {
+        guard let file = try? Data(contentsOf: URL(fileURLWithPath: "build/samples/\(n).jpg")), let (_, result) = try run("ai_green\(i + 1)", file, plantLook: green) else { print("AI TEST no sample \(n)"); continue }
+        let isPlant = result.summary.hasPrefix("Plant")
+        print("AI TEST green", n, result.summary)
+        if isPlant != result.summary.contains("lush green") { fail("the green look is on the wrong photo") }
     }
 }
 print("AI TEST done")

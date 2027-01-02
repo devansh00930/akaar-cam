@@ -40,6 +40,8 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published private(set) var fStop: Float              // f-number of Portrait
     @Published private(set) var autoMacro: Bool          // 1x photos take the 0.5x lens when something is too near
     @Published private(set) var isMacro = false          // it does so right now
+    @Published private(set) var greenPlants: Bool        // the AI gives plants the green look
+    @Published private(set) var logCopy: Bool            // a flat log photo is saved next to the normal one
     @Published private(set) var nightMode: Bool          // in the dark, photos are made from a series
     @Published private(set) var isDark = false
     @Published private(set) var nightStep = NightStep.none
@@ -215,6 +217,8 @@ final class CameraEngine: NSObject, ObservableObject {
         fStop = PortraitBlur.stops.contains(savedStop) ? savedStop : 2.8
         autoMacro = defaults.object(forKey: "autoMacro") as? Bool ?? true
         nightMode = defaults.object(forKey: "nightMode") as? Bool ?? true
+        greenPlants = defaults.object(forKey: "greenPlants") as? Bool ?? true
+        logCopy = defaults.bool(forKey: "logCopy")
         let savedSlow = defaults.integer(forKey: "slowRate")
         slowRate = slowMotionRates.contains(savedSlow) ? savedSlow : 120
         let savedInterval = defaults.double(forKey: "lapseInterval")
@@ -256,6 +260,7 @@ final class CameraEngine: NSObject, ObservableObject {
             if let map = SpotStore.load(lens.rawValue) { spotMaps[lens] = map }
         }
         ai?.isHeld = { [weak self] in self?.isRecording == true || (self?.nightStep ?? .none) != .none }
+        ai?.plantLook = greenPlants ? luts.green.flatMap { luts.table(for: $0) } : nil
         ai?.spotGain = { [weak self] name in
             guard let self, let lens = Lens(rawValue: name), let map = spotMaps[lens] else { return nil }
             return gainTexture(for: lens, map: map)
@@ -577,6 +582,17 @@ final class CameraEngine: NSObject, ObservableObject {
         aiEnhance = value
         UserDefaults.standard.set(value, forKey: "aiEnhance")
         updateLook()
+    }
+
+    func setGreenPlants(_ value: Bool) {
+        greenPlants = value
+        UserDefaults.standard.set(value, forKey: "greenPlants")
+        ai?.plantLook = value ? luts.green.flatMap { luts.table(for: $0) } : nil
+    }
+
+    func setLogCopy(_ value: Bool) {
+        logCopy = value
+        UserDefaults.standard.set(value, forKey: "logCopy")
     }
 
     func keepMap(_ map: SpotMap, for lens: Lens) {
@@ -1516,6 +1532,13 @@ final class CameraEngine: NSObject, ObservableObject {
     // MARK: Looks
 
     func select(_ look: Look?) {
+        // The green look has dark edges. They come and go with it, unless the slider was moved.
+        if look?.id == LUTStore.greenID, edits[.vignette] == 0 {
+            edits[.vignette] = LUTStore.greenVignette
+        } else if selectedLook?.id == LUTStore.greenID, look?.id != LUTStore.greenID, edits[.vignette] == LUTStore.greenVignette {
+            edits[.vignette] = 0
+        }
+        UserDefaults.standard.set(edits.values, forKey: "edits")
         selectedLook = look
         if photoLog { setPhotoLog(false) }
         UserDefaults.standard.set(look?.id ?? "none", forKey: "look")
@@ -1603,8 +1626,8 @@ final class CameraEngine: NSObject, ObservableObject {
     private func updateLook() {
         var state = LookState()
         if usesPhotoLog {
-            // An empty LUT: the preview shows flat log.
-            state.lut = processor.flatMap { LUTStore.flat(device: $0.device) }
+            // The preview shows the same flat log that is saved.
+            state.lut = processor.flatMap { LUTStore.photoLog(device: $0.device) }
         } else if simple {
             // Photos are normal pictures already. Video becomes one with the Natural LUT.
             if let processor, !mode.isStill, let natural = luts.natural {
@@ -1723,7 +1746,7 @@ final class CameraEngine: NSObject, ObservableObject {
         let natural = luts.natural.flatMap { luts.table(for: $0) }
         let jobs = looks.compactMap { look in luts.table(for: look).map { (look.id, $0) } }
         sampleScene { scene in
-            var images: [String: CGImage] = ["log": scene.image(with: nil), "none": scene.image(with: natural)].compactMapValues { $0 }
+            var images: [String: CGImage] = ["log": scene.image(with: mode.isStill ? LogPhoto.preview : nil), "none": scene.image(with: natural)].compactMapValues { $0 }
             for (id, table) in jobs { images[id] = scene.image(with: table) }
             DispatchQueue.main.async { completion(images) }
         }
@@ -1839,7 +1862,7 @@ final class CameraEngine: NSObject, ObservableObject {
     private func keepShotImage() {
         shotImage = nil
         let recipe = self.recipe
-        let table = usesPhotoLog ? nil : (simple ? luts.natural : selectedLook).flatMap { luts.table(for: $0) }
+        let table = usesPhotoLog ? LogPhoto.preview : (simple ? luts.natural : selectedLook).flatMap { luts.table(for: $0) }
         sampleScene { scene in
             let image = scene.image(with: recipe?.table() ?? table)
             DispatchQueue.main.async { self.shotImage = image }
@@ -1988,7 +2011,7 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     private func takeSinglePhoto() {
-        let raw = usesPhotoRaw || (usesPhotoLog && canShootRaw) ? photoFormat : 0
+        let raw = usesPhotoRaw ? photoFormat : 0
         let size = photoSize == .full && canShoot48 ? fullPhotoSize : normalPhotoSize
         let angle = rotation?.videoRotationAngleForHorizonLevelCapture ?? 90
         let flash = flashOn && hasFlash
@@ -2063,14 +2086,13 @@ final class CameraEngine: NSObject, ObservableObject {
             }
             if usesPhotoLog {
                 DispatchQueue.global(qos: .userInitiated).async {
-                    // ProRAW gives real log. Without it the normal photo is flattened.
-                    let flat = isRaw ? LogPhoto.make(from: data, repair: repair)
-                        : PhotoGrader.grade(data, table: Edits().combined(with: nil, strength: 1), strength: 1, repair: repair)
+                    let flat = isRaw ? LogPhoto.make(from: data, repair: repair) : LogPhoto.flat(from: data, repair: repair)
                     self.savePhoto(flat ?? data, lutFailed: false)
                     if flat == nil { DispatchQueue.main.async { self.message = "Log did not work. The original photo was saved." } }
                 }
                 return
             }
+            if logCopy, !isRaw, mode == .photo { saveLogCopy(data, repair: repair) }
             // ProRAW stays untouched. A normal photo gets the LUT that is on screen.
             let recipe = isRaw ? nil : self.recipe
             let table = isRaw || simple ? nil : selectedLook.flatMap { luts.table(for: $0) }
@@ -2081,6 +2103,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 effects.stop = fStop
                 effects.focus = tapPoint
             }
+            effects.adapts = !isRaw && !simple && selectedLook?.id == LUTStore.greenID
             let isPortrait = mode == .portrait, done = effects
             if usesAI, !isRaw, let ai {
                 // The camera is free again as soon as the photo is stored. The AI saves it to Photos later.
@@ -2113,6 +2136,31 @@ final class CameraEngine: NSObject, ObservableObject {
                     if PortraitBlur.foundNothing { DispatchQueue.main.async { self.message = "Nothing to keep sharp was found. Saved without blur." } }
                 }
                 self.savePhoto(graded ?? data, lutFailed: graded == nil)
+            }
+        }
+    }
+
+    /// The same photo as flat log, for grading later. The normal one goes its own way.
+    private func saveLogCopy(_ data: Data, repair: PhotoRepair?) {
+        var task = UIBackgroundTaskIdentifier.invalid
+        let end = {
+            guard task != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(task)
+            task = .invalid
+        }
+        task = UIApplication.shared.beginBackgroundTask(expirationHandler: end)
+        var calm = repair
+        calm?.keepsLight = true
+        DispatchQueue.global(qos: .utility).async { [calm] in
+            let flat = LogPhoto.flat(from: data, repair: calm)
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                guard let flat, status == .authorized || status == .limited else {
+                    Diagnostics.shared.note("no log copy")
+                    return DispatchQueue.main.async(execute: end)
+                }
+                PHPhotoLibrary.shared().performChanges({
+                    PHAssetCreationRequest.forAsset().addResource(with: .photo, data: flat, options: nil)
+                }, completionHandler: { _, _ in DispatchQueue.main.async(execute: end) })
             }
         }
     }

@@ -45,6 +45,11 @@ final class LUTStore: ObservableObject {
     /// Turns log into a normal looking picture.
     var natural: Look? { look(id: "clean.natural") }
 
+    /// Dark leaves and clear flowers. It belongs together with a vignette and the right brightness.
+    static let greenID = "akaar.lush-green"
+    static let greenVignette: Float = 0.7
+    var green: Look? { look(id: LUTStore.greenID) }
+
     var defaultLook: Look? { look(id: "clean.natural") ?? builtIn.first }
 
     func look(id: String) -> Look? { looks.first { $0.id == id } }
@@ -88,6 +93,9 @@ final class LUTStore: ObservableObject {
         // Natural first, so the starting point is always easy to find.
         if let index = looks.firstIndex(where: { $0.id == "clean.natural" }) {
             looks.insert(looks.remove(at: index), at: 0)
+        }
+        if let index = looks.firstIndex(where: { $0.id == LUTStore.greenID }), index > 1 {
+            looks.insert(looks.remove(at: index), at: 1)
         }
         updateCategories()
     }
@@ -184,16 +192,11 @@ final class LUTStore: ObservableObject {
         return texture
     }
 
-    private static var flatTexture: MTLTexture?
+    private static var logTexture: MTLTexture?
 
-    /// A LUT that changes nothing.
-    static func flat(device: MTLDevice) -> MTLTexture? {
-        if flatTexture == nil {
-            var rgb: [Float] = []
-            for b in 0..<2 { for g in 0..<2 { for r in 0..<2 { rgb += [Float(r), Float(g), Float(b)] } } }
-            flatTexture = texture(size: 2, rgb: rgb, device: device)
-        }
-        return flatTexture
+    static func photoLog(device: MTLDevice) -> MTLTexture? {
+        if logTexture == nil, case .float(let size, let rgb) = LogPhoto.preview { logTexture = texture(size: size, rgb: rgb, device: device) }
+        return logTexture
     }
 
     private static func makeTexture(size: Int, format: MTLPixelFormat, device: MTLDevice) -> MTLTexture? {
