@@ -51,3 +51,20 @@ var effects = PhotoEffects()
 effects.adapts = true
 let dark = photo(0.5), plain = read(PhotoGrader.grade(dark, table: table, strength: 1)), helped = read(PhotoGrader.grade(dark, table: table, strength: 1, effects: effects))
 print("LOOK TEST grey in a dark photo", plain[4].y, "->", helped[4].y, helped[4].y > plain[4].y * 1.3 && helped[4].y < 0.5 ? "OK" : "error")
+// A pot on a grey floor: little green, so the floor stays grey and the sunlight white.
+let before = colours, grey = SIMD3<Float>(repeating: 0.55), white = SIMD3<Float>(repeating: 0.95)
+func floorPhoto() -> Data {
+    let set: [SIMD3<Float>] = [grey, grey, white, grey, before[0], grey, grey, white, grey, grey * 0.6, grey * 0.6, grey]
+    var bytes = [UInt8](repeating: 255, count: 400 * 300 * 4)
+    for y in 0..<300 { for x in 0..<400 { let c = set[y / 100 * 4 + x / 100] * 255 + 0.5; for k in 0..<3 { bytes[(y * 400 + x) * 4 + k] = UInt8(c[k]) } } }
+    let image = CGImage(width: 400, height: 300, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 1600, space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                        provider: CGDataProvider(data: Data(bytes) as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+    let data = NSMutableData(), d = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)!
+    CGImageDestinationAddImage(d, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+    CGImageDestinationFinalize(d)
+    return data as Data
+}
+effects.vignette = PhotoEffects.greenVignette
+let floor = read(PhotoGrader.grade(floorPhoto(), table: table, strength: 1, effects: effects)), full = read(PhotoGrader.grade(floorPhoto(), table: table, strength: 1))
+print("LOOK TEST floor grey", floor[5], "was", full[5], "white", floor[2], "was", full[2], "leaf", floor[4],
+      floor[2].min() > 0.82 && abs(floor[5].x - floor[5].z) < 0.03 && floor[5].y > full[5].y && floor[4].y > floor[4].x * 1.3 ? "OK" : "error")

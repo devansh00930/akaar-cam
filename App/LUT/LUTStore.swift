@@ -47,7 +47,7 @@ final class LUTStore: ObservableObject {
 
     /// Dark leaves and clear flowers. It belongs together with a vignette and the right brightness.
     static let greenID = "akaar.lush-green"
-    static let greenVignette: Float = 0.7
+    static let greenVignette = PhotoEffects.greenVignette
     var green: Look? { look(id: LUTStore.greenID) }
 
     var defaultLook: Look? { look(id: "clean.natural") ?? builtIn.first }

@@ -58,6 +58,8 @@ final class AIQueue: ObservableObject {
     private var photoPart = 0.0                                     // main, never goes back
     private var pulse: Timer?                                       // main
     private var usual = 12.0                                        // main, seconds for a photo, learned from the last ones
+    private var usualClosed = 60.0                                  // the same for a closed app, where the graphics chip is not allowed
+    private var steady = SteadyProgress()                           // main
     private let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("AIQueue", isDirectory: true)
 
@@ -98,6 +100,7 @@ final class AIQueue: ObservableObject {
         let name = "\(bundle).ai.\(UUID().uuidString)"
         longName = name
         finishedInLong = 0
+        steady = SteadyProgress()
         let problem = AKLongWork.start(withIdentifier: name, title: "AI Enhance", subtitle: subtitle, began: { [weak self] work in
             guard let self, longName == name, !jobs.isEmpty else { return work.finish(true) }
             long = work
@@ -105,9 +108,9 @@ final class AIQueue: ObservableObject {
             report(0)
             self.work()
         }, expired: { [weak self] work in
-            // iOS writes "Task failed" below this. The photo itself is safe.
+            // The photo itself is safe, so this is no failure. iOS may still write one below it.
             work.setTitle("Photo is safe", subtitle: "Open Akaar Cam to finish it")
-            work.finish(false)
+            work.finish(true)
             guard let self, longName == name else { return }
             long = nil
             longName = nil
@@ -130,6 +133,7 @@ final class AIQueue: ObservableObject {
 
     private func giveBackTime() {
         if let long {
+            long.setDone(SteadyProgress.total, of: SteadyProgress.total)
             long.finish(true)
         } else if let longName {
             AKLongWork.cancel(longName)
@@ -142,13 +146,16 @@ final class AIQueue: ObservableObject {
         }
     }
 
+    private var isClosed: Bool { UIApplication.shared.applicationState == .background }
+
     private var subtitle: String { jobs.count <= 1 ? "Finishing your photo" : "\(jobs.count) photos left" }
 
     /// 0...1 of the photo in work
     private func report(_ part: Double) {
         photoPart = max(photoPart, min(part, 1))
-        long?.setDone(Int64((Double(finishedInLong) + photoPart) * 1000), of: Int64((finishedInLong + max(jobs.count, 1)) * 1000))
-        long?.setTitle("AI Enhance", subtitle: subtitle)
+        guard let long else { return }
+        long.setDone(steady.move(to: (Double(finishedInLong) + photoPart) / Double(finishedInLong + max(jobs.count, 1))), of: SteadyProgress.total)
+        long.setTitle("AI Enhance", subtitle: subtitle)
     }
 
     /// iOS stops a task that reports nothing for a while, and looking, blur and saving have no steps of their own.
@@ -161,7 +168,7 @@ final class AIQueue: ObservableObject {
                 self?.pulse = nil
                 return
             }
-            report(0.97 * (1 - exp(-Date().timeIntervalSince(photoStart) / usual)))
+            report(0.97 * (1 - exp(-Date().timeIntervalSince(photoStart) / (isClosed ? usualClosed : usual))))
         }
     }
 
@@ -339,7 +346,8 @@ final class AIQueue: ObservableObject {
             remove(job.name)
             jobs.removeAll { $0.name == job.name }
             finishedInLong += 1
-            usual = min(max(usual * 0.5 + Date().timeIntervalSince(photoStart) * 0.5, 4), 90)
+            let seconds = Date().timeIntervalSince(photoStart)
+            if isClosed { usualClosed = min(max(usualClosed * 0.5 + seconds * 0.5, 15), 300) } else { usual = min(max(usual * 0.5 + seconds * 0.5, 4), 90) }
         }
         waiting = jobs.count
         show(text)

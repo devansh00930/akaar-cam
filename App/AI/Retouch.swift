@@ -321,13 +321,15 @@ struct Retouch {
         if sky < 0.999 {
             let clear = (c - SIMD3(f1.x, f1.y, f1.z)).clamped(lowerBound: .zero, upperBound: .one)
             let old = Retouch.level(clear), base = min(max(f0.z * old + f0.w, 0), 1), gain = gains[Int(base * 255)]
-            let new = min(max(old * gain + 0.02 * amount + (old - base) * gain * 0.35 * amount, 0), 1)
+            // The darkest walls do not stay black, but they get no extra contrast and no strong colours: there is only grain.
+            let solid = Retouch.smooth(0.03, 0.16, base)
+            let new = min(max(old * gain + (0.045 - 0.025 * solid) * amount + (old - base) * gain * 0.35 * amount * solid, 0), 1)
             var colour = Retouch.relight(clear, old, new, 0.55)
             let now = Retouch.level(colour)
             colour -= SIMD3(repeating: now)
             colour.z -= max(min(colour.z, colour.z - colour.y), 0) * 0.9       // opened shadows turn purple otherwise
             colour -= SIMD3(repeating: Retouch.level(colour))
-            out = SIMD3(repeating: now) + colour * (1 + 0.3 * amount) + SIMD3(0.010, 0.002, -0.010) * amount + SIMD3(1, 0.66, 0.3) * f3.y
+            out = SIMD3(repeating: now) + colour * (1 + (0.55 * solid - 0.25) * amount) + SIMD3(0.010, 0.002, -0.010) * amount + SIMD3(1, 0.66, 0.3) * f3.y
             out *= 1 - sky
         }
         if sky > 0.001 {

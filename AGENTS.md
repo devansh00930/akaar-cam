@@ -92,3 +92,11 @@ README.md explains the features (Hinglish). CREDITS.md has the licences and must
 - Look `akaar.lush-green`: `tools/green_look.py` holds the formula and puts it at the end of `looks.bin`. Run it again after `make_luts.py`. It belongs together with vignette 0.7 (`LUTStore.greenVignette`) and `PhotoEffects.adapts`, which makes dark photos brighter first. Brightness is changed with one factor for all colours, else flowers turn pale.
 - `AIFinisher.isGreen`: plants without a sky get the look by themselves. Switch: Settings > Green look for plants.
 - Test: `tools/tests/look_test.swift`. His own photos are not in the repo, because it is public.
+
+## Version 2.7 (2 January 2027): balance and "Task failed"
+
+- "Task failed" in the closed app: iOS ends continued work when its progress does not move for about 30 seconds (Apple engineers in the developer forums). The progress ran to 97 % with the speed of the open app and then stood still, because a closed app may not use the graphics chip and is much slower. It also went back when photos were added. `SteadyProgress` moves with every call and never goes back. Each photo is stored first, so none was lost.
+- iOS still writes "Task failed" when the app is swiped away or killed for memory. Nothing can be done about that from inside.
+- Green look: as strong as there is green in the photo (`PhotoGrader.measure`), 55 % at least. With little green, whites stay white and the vignette is weaker.
+- Against the sun: the darkest walls open a little more, without extra contrast or strong colours. AI detail fades out in the dark (it made bricks look like wood).
+- Test: `tools/tests/progress_test.swift`, `look_test.swift` (floor).

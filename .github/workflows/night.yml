@@ -19,6 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
+          mkdir -p build/p; cp tools/tests/progress_test.swift build/p/main.swift
+          swiftc -O build/p/main.swift App/AI/SteadyProgress.swift -o build/p/run && ./build/p/run || echo "error: progress failed"
           mkdir -p build/run build/test; cp tools/tests/night_test.swift build/run/main.swift
           curl -sfL "https://picsum.photos/id/164/2000/1500.jpg" -o build/a.jpg
           swiftc -O build/run/main.swift App/Night/NightStack.swift -o build/run/run && ./build/run/run build/a.jpg || echo "error: night failed"

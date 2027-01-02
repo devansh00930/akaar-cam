@@ -120,7 +120,7 @@ final class AIFinisher {
                 && !insight.labels.contains { $0.hasPrefix("sky ") || $0.hasPrefix("blue_sky ") }
             var effects = given
             if isGreen {
-                effects.vignette = 0.7
+                effects.vignette = PhotoEffects.greenVignette
                 effects.adapts = true
             }
             // 2. Lens spots and haze, on the picture as the sensor saw it.
@@ -374,7 +374,9 @@ final class AIFinisher {
                                     for x in 0..<(columns * 2) {
                                         var c = from[x]
                                         let d = SIMD4<Float>(line[x]) / 255
-                                        c += (SIMD4(d.z, d.y, d.x, 1) - c) * mask.at(left * 2 + x, top * 2 + y, m)
+                                        // In the dark the model has little to see and paints things that are not there.
+                                        let seen = min(max((0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z - 0.08) / 0.2, 0), 1)
+                                        c += (SIMD4(d.z, d.y, d.x, 1) - c) * (mask.at(left * 2 + x, top * 2 + y, m) * (0.25 + 0.75 * seen))
                                         c.clamp(lowerBound: .zero, upperBound: .one)
                                         if let table {
                                             c = AIFinisher.look(up: c, table)
