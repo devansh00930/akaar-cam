@@ -84,7 +84,8 @@ for turn in [5, 7, 2, 4] {
     let worst = a.count == wanted.count ? zip(a, wanted).map { let d = $0 - $1; return max(abs(d.x), abs(d.y), abs(d.z)) }.max()! : 9
     // Log is flat, so only the order of the colours is compared there.
     let same = b.count == wanted.count && zip(b, wanted).allSatisfy { got, c in
-        let i = colours.indices.min { let p = colours[$0] - c, q = colours[$1] - c; return (p * p).sum() < (q * q).sum() }!
+        let far: [Float] = colours.map { (k: SIMD3<Float>) -> Float in let d = k - c; return (d * d).sum() }
+        let i = far.firstIndex(of: far.min()!)!
         let d = got - logged[i]
         return max(abs(d.x), abs(d.y), abs(d.z)) < 0.03
     }
